@@ -1,0 +1,51 @@
+{
+  "name": "eluinstnt",
+  "version": "1.0.0",
+  "description": "EluInstnt — Local AI-powered lead generation and cold outreach",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.js",
+  "scripts": {
+    "dev": "concurrently -n BE,FE,EL -c magenta,cyan,yellow \"yarn dev:backend\" \"vite\" \"wait-on http://localhost:5173 && wait-on http-get://127.0.0.1:8000/health && yarn node ./scripts/run-electron.mjs\"",
+    "dev:backend": "cd backend && ../.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload --log-level info",
+    "dev:frontend": "vite",
+    "dev:electron": "wait-on http://localhost:5173 && wait-on http-get://127.0.0.1:8000/health && yarn node ./scripts/run-electron.mjs",
+    "build": "vite build && electron-builder",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "framer-motion": "^12.6.0",
+    "leaflet": "^1.9.4",
+    "lucide-react": "^0.475.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-leaflet": "^5.0.0",
+    "react-router-dom": "^7.5.0",
+    "recharts": "^2.15.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@vitejs/plugin-react": "^4.6.0",
+    "concurrently": "^9.1.0",
+    "electron": "^35.1.2",
+    "electron-builder": "^26.0.0",
+    "tailwindcss": "^4.1.4",
+    "vite": "^7.0.4",
+    "wait-on": "^8.0.0"
+  },
+  "build": {
+    "appId": "com.eluinstnt.app",
+    "productName": "EluInstnt",
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.business"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "backend/**/*"
+    ]
+  },
+  "packageManager": "yarn@4.13.0+sha512.5c20ba010c99815433e5c8453112165e673f1c7948d8d2b267f4b5e52097538658388ebc9f9580656d9b75c5cc996f990f611f99304a2197d4c56d21eea370e7"
+}

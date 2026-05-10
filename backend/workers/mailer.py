@@ -1,0 +1,702 @@
+"""
+EluInstnt — Mailer worker
+==========================
+Standalone email functionality for the Mailer screen:
+
+* **Connection check** — verifies SMTP login works AND IMAP login works,
+  with separate green/red flags for each so the UI can tell the user
+  exactly which one is broken.
+* **Unread inbox** — reads the IMAP INBOX folder for unread messages,
+  returning them as a flat list (no threading) sorted newest-first.
+  Handles 100s of messages without blocking by capping at the most
+  recent N envelopes — full bodies are fetched lazily by ID.
+* **Send manual email** — sends a one-off email through the same SMTP
+  config the cold-outreach pipeline uses, but without the tracking
+  pixel (this is for personal correspondence, not outreach). Supports
+  attachments and an auto-appended signature.
+
+SSL handling
+------------
+We auto-detect implicit SSL (port 465) vs STARTTLS (port 587) so the
+mailer works whether the user is on Hostinger, Gmail, or any other
+provider. The detection is cfg-aware (uses ``use_ssl`` if present) and
+falls back to port-number convention. Override via ``SMTP_USE_SSL`` env.
+
+Public surface
+--------------
+``check_connection() -> ConnectionStatus``
+``list_unread(limit=50) -> list[InboxMessage]``
+``get_message(uid) -> Optional[InboxMessage]``  # full body
+``send_manual_email(to, subject, body, *, from_name, attachments,
+                    signature) -> ManualSendResult``
+``get_signature() -> str``
+``set_signature(text) -> None``
+"""
+
+from __future__ import annotations
+
+import asyncio
+import email as stdlib_email
+import html
+import imaplib
+import logging
+import mimetypes
+import os
+import re
+import ssl
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email import policy
+from email.message import EmailMessage
+from email.utils import parseaddr, parsedate_to_datetime
+from typing import Optional
+
+import aiosmtplib
+
+import config
+from db.connection import execute, fetch_one
+from workers.sender import (
+    SenderNotConfigured,
+    _cfg as _smtp_cfg,
+)
+from workers.tracker import _imap_config
+
+log = logging.getLogger("eluinstnt.mailer")
+
+
+# Settings table key for the user's saved signature. We keep a single
+# row rather than per-channel rows because most users want one signature
+# everywhere; the cold-outreach pipeline ignores this and uses
+# ``config.email_signature()`` for backwards compatibility.
+_SIGNATURE_SETTING_KEY = "mailer_signature"
+
+# Hard cap to keep the SMTP server happy and the UI snappy. Hostinger,
+# Gmail, and Office 365 all reject messages over ~25MB; we cap below
+# that to leave headroom for MIME encoding overhead (~33% expansion
+# from base64).
+_MAX_TOTAL_ATTACHMENT_BYTES = 15 * 1024 * 1024
+_MAX_ATTACHMENT_COUNT = 10
+
+
+# --------------------------------------------------------------------------- #
+# SSL mode detection — works with old AND new sender.py
+# --------------------------------------------------------------------------- #
+def _resolve_use_ssl(cfg: dict) -> bool:
+    """Decide whether to use implicit SSL or STARTTLS for an SMTP connection.
+
+    Resolution order (first hit wins):
+
+      1. ``SMTP_USE_SSL`` environment variable. Set this when you
+         absolutely need to override the auto-detection.
+      2. The ``use_ssl`` key on the cfg dict, if present (the new
+         multi-provider ``sender._cfg`` returns this).
+      3. Auto-detect from port number: 465 → True, anything else → False.
+
+    Why not just trust ``cfg['use_ssl']``? Because the original
+    ``sender._cfg`` (Gmail-only) doesn't include that key, and the older
+    cold-outreach setups out there are still using it. Reading that key
+    unconditionally would crash with ``KeyError`` on those installs.
+    """
+    raw = os.getenv("SMTP_USE_SSL", "").strip().lower()
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    if raw in ("false", "0", "no", "off"):
+        return False
+
+    if "use_ssl" in cfg:
+        return bool(cfg["use_ssl"])
+
+    return cfg.get("port") == 465
+
+
+# --------------------------------------------------------------------------- #
+# Result types
+# --------------------------------------------------------------------------- #
+@dataclass(slots=True)
+class ConnectionStatus:
+    """Per-protocol connection health."""
+    smtp_ok: bool
+    smtp_error: Optional[str] = None
+    imap_ok: bool = False
+    imap_error: Optional[str] = None
+    smtp_email: Optional[str] = None
+    smtp_host: Optional[str] = None
+    imap_host: Optional[str] = None
+
+    @property
+    def fully_connected(self) -> bool:
+        return self.smtp_ok and self.imap_ok
+
+    def to_dict(self) -> dict:
+        return {
+            "smtp_ok": self.smtp_ok,
+            "smtp_error": self.smtp_error,
+            "imap_ok": self.imap_ok,
+            "imap_error": self.imap_error,
+            "smtp_email": self.smtp_email,
+            "smtp_host": self.smtp_host,
+            "imap_host": self.imap_host,
+            "fully_connected": self.fully_connected,
+        }
+
+
+@dataclass(slots=True)
+class InboxMessage:
+    uid: str
+    from_name: str
+    from_email: str
+    subject: str
+    date: Optional[datetime]
+    preview: str
+    unread: bool
+    body: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "uid": self.uid,
+            "from_name": self.from_name,
+            "from_email": self.from_email,
+            "subject": self.subject,
+            "date": self.date.isoformat() if self.date else None,
+            "preview": self.preview,
+            "unread": self.unread,
+            "body": self.body,
+        }
+
+
+@dataclass(slots=True)
+class ManualSendResult:
+    ok: bool
+    message_id: Optional[str] = None
+    error: Optional[str] = None
+    attached_count: int = 0
+    attached_bytes: int = 0
+
+
+@dataclass(slots=True)
+class Attachment:
+    """One MIME attachment to be added to a manual email.
+
+    ``content`` is raw bytes (not base64) — the email library handles
+    encoding. ``content_type`` defaults to ``application/octet-stream``
+    when we can't sniff it from the filename.
+    """
+    filename: str
+    content: bytes
+    content_type: Optional[str] = None
+
+
+# --------------------------------------------------------------------------- #
+# Connection check
+# --------------------------------------------------------------------------- #
+async def _check_smtp() -> tuple[bool, Optional[str], Optional[str], Optional[str]]:
+    try:
+        cfg = _smtp_cfg()
+    except SenderNotConfigured as e:
+        return False, str(e), None, None
+
+    use_ssl = _resolve_use_ssl(cfg)
+    client = aiosmtplib.SMTP(
+        hostname=cfg["host"],
+        port=cfg["port"],
+        use_tls=use_ssl,
+        start_tls=not use_ssl,
+        timeout=10.0,
+    )
+    try:
+        await client.connect()
+        await client.login(cfg["email"], cfg["password"])
+        await client.quit()
+        return True, None, cfg["email"], cfg["host"]
+    except Exception as e:  # noqa: BLE001
+        log.warning("[mailer] SMTP check failed: %s", e)
+        try:
+            await client.quit()
+        except Exception:  # noqa: BLE001
+            pass
+        return False, _short_err(e), cfg["email"], cfg["host"]
+
+
+def _short_err(e: Exception) -> str:
+    msg = str(e)
+    for prefix in ("Connection lost: ", "SMTP error: ", "IMAP error: "):
+        if msg.startswith(prefix):
+            msg = msg[len(prefix):]
+    return msg[:200]
+
+
+def _check_imap_sync() -> tuple[bool, Optional[str], Optional[str]]:
+    cfg = _imap_config()
+    if not cfg:
+        return False, "IMAP credentials not configured", None
+    try:
+        ctx = ssl.create_default_context()
+        client = imaplib.IMAP4_SSL(cfg["host"], cfg["port"], ssl_context=ctx, timeout=10)
+        client.login(cfg["email"], cfg["password"])
+        client.logout()
+        return True, None, cfg["host"]
+    except Exception as e:  # noqa: BLE001
+        log.warning("[mailer] IMAP check failed: %s", e)
+        return False, _short_err(e), cfg["host"]
+
+
+async def check_connection() -> ConnectionStatus:
+    smtp_task = asyncio.create_task(_check_smtp())
+    imap_task = asyncio.to_thread(_check_imap_sync)
+    smtp_ok, smtp_err, smtp_email, smtp_host = await smtp_task
+    imap_ok, imap_err, imap_host = await imap_task
+    return ConnectionStatus(
+        smtp_ok=smtp_ok, smtp_error=smtp_err,
+        imap_ok=imap_ok, imap_error=imap_err,
+        smtp_email=smtp_email, smtp_host=smtp_host, imap_host=imap_host,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Inbox listing
+# --------------------------------------------------------------------------- #
+def _decode_header_value(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    try:
+        from email.header import decode_header
+        parts = decode_header(raw)
+        out: list[str] = []
+        for chunk, charset in parts:
+            if isinstance(chunk, bytes):
+                out.append(chunk.decode(charset or "utf-8", errors="replace"))
+            else:
+                out.append(chunk)
+        return "".join(out).strip()
+    except Exception:  # noqa: BLE001
+        return raw.strip()
+
+
+def _extract_text_body(msg: EmailMessage, max_len: int = 200) -> str:
+    plain: Optional[str] = None
+    html_body: Optional[str] = None
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        cd = part.get("Content-Disposition", "")
+        if "attachment" in (cd or "").lower():
+            continue
+        if ctype == "text/plain" and plain is None:
+            try:
+                plain = part.get_content()
+            except Exception:  # noqa: BLE001
+                pass
+        elif ctype == "text/html" and html_body is None:
+            try:
+                html_body = part.get_content()
+            except Exception:  # noqa: BLE001
+                pass
+
+    body = plain or html_body or ""
+    if not plain and html_body:
+        body = re.sub(r"<[^>]+>", " ", html_body)
+        body = html.unescape(body)
+    body = re.sub(r"\s+", " ", body).strip()
+    if max_len and len(body) > max_len:
+        body = body[: max_len - 1] + "…"
+    return body
+
+
+def _full_text_body(msg: EmailMessage) -> str:
+    return _extract_text_body(msg, max_len=0)
+
+
+def _list_unread_sync(limit: int) -> list[InboxMessage]:
+    cfg = _imap_config()
+    if not cfg:
+        return []
+    msgs: list[InboxMessage] = []
+    try:
+        ctx = ssl.create_default_context()
+        client = imaplib.IMAP4_SSL(cfg["host"], cfg["port"], ssl_context=ctx, timeout=15)
+        client.login(cfg["email"], cfg["password"])
+        try:
+            client.select("INBOX", readonly=True)
+            status, data = client.uid("SEARCH", None, "UNSEEN")
+            if status != "OK":
+                return []
+            uids = (data[0] or b"").split()
+            uids = list(reversed(uids))[:limit]
+            if not uids:
+                return []
+            uid_set = b",".join(uids)
+            status, data = client.uid(
+                "FETCH", uid_set,
+                "(BODY.PEEK[HEADER] BODY.PEEK[TEXT])",
+            )
+            if status != "OK":
+                return []
+            for item in data:
+                if not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                response, body_bytes = item[0], item[1]
+                if not isinstance(body_bytes, (bytes, bytearray)):
+                    continue
+                m = re.search(rb"UID (\d+)", response or b"")
+                uid_str = m.group(1).decode() if m else ""
+                try:
+                    parsed = stdlib_email.message_from_bytes(
+                        body_bytes, policy=policy.default
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+                from_raw = parsed.get("From", "")
+                from_name, from_email = parseaddr(from_raw)
+                subject = _decode_header_value(parsed.get("Subject", ""))
+                date_obj: Optional[datetime] = None
+                if parsed.get("Date"):
+                    try:
+                        date_obj = parsedate_to_datetime(parsed["Date"])
+                        if date_obj and date_obj.tzinfo is not None:
+                            date_obj = date_obj.astimezone(timezone.utc)
+                    except (TypeError, ValueError):
+                        date_obj = None
+                preview = _extract_text_body(parsed, max_len=200)
+                msgs.append(InboxMessage(
+                    uid=uid_str,
+                    from_name=_decode_header_value(from_name) or from_email,
+                    from_email=from_email,
+                    subject=subject or "(no subject)",
+                    date=date_obj,
+                    preview=preview,
+                    unread=True,
+                ))
+        finally:
+            try:
+                client.logout()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as e:  # noqa: BLE001
+        log.warning("[mailer] list_unread failed: %s", e)
+        return []
+    msgs.sort(
+        key=lambda m: m.date or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    return msgs
+
+
+async def list_unread(limit: int = 50) -> list[InboxMessage]:
+    return await asyncio.to_thread(_list_unread_sync, max(1, min(limit, 200)))
+
+
+def _get_message_sync(uid: str) -> Optional[InboxMessage]:
+    cfg = _imap_config()
+    if not cfg:
+        return None
+    try:
+        ctx = ssl.create_default_context()
+        client = imaplib.IMAP4_SSL(cfg["host"], cfg["port"], ssl_context=ctx, timeout=15)
+        client.login(cfg["email"], cfg["password"])
+        try:
+            client.select("INBOX", readonly=True)
+            status, data = client.uid("FETCH", uid.encode(), "(BODY.PEEK[])")
+            if status != "OK" or not data or not data[0]:
+                return None
+            body_bytes = data[0][1]
+            if not isinstance(body_bytes, (bytes, bytearray)):
+                return None
+            parsed = stdlib_email.message_from_bytes(body_bytes, policy=policy.default)
+            from_raw = parsed.get("From", "")
+            from_name, from_email = parseaddr(from_raw)
+            subject = _decode_header_value(parsed.get("Subject", ""))
+            date_obj: Optional[datetime] = None
+            if parsed.get("Date"):
+                try:
+                    date_obj = parsedate_to_datetime(parsed["Date"])
+                    if date_obj and date_obj.tzinfo is not None:
+                        date_obj = date_obj.astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    date_obj = None
+            full_body = _full_text_body(parsed)
+            return InboxMessage(
+                uid=uid,
+                from_name=_decode_header_value(from_name) or from_email,
+                from_email=from_email,
+                subject=subject or "(no subject)",
+                date=date_obj,
+                preview=(full_body[:200] + "…") if len(full_body) > 200 else full_body,
+                unread=True,
+                body=full_body,
+            )
+        finally:
+            try:
+                client.logout()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as e:  # noqa: BLE001
+        log.warning("[mailer] get_message %s failed: %s", uid, e)
+        return None
+
+
+async def get_message(uid: str) -> Optional[InboxMessage]:
+    return await asyncio.to_thread(_get_message_sync, uid)
+
+
+# --------------------------------------------------------------------------- #
+# Signature persistence
+# --------------------------------------------------------------------------- #
+async def get_signature() -> str:
+    """Return the user's saved signature text, or the default config one.
+
+    Falls back to ``config.email_signature()`` (the same signature the
+    cold-outreach pipeline uses) when the user hasn't customised one
+    via the Mailer. That way every email — manual or pipeline — speaks
+    in the same voice by default, and the user only has to override
+    if they specifically want a different signature for manual sends.
+    """
+    try:
+        row = await fetch_one(
+            "SELECT value FROM settings WHERE key = $1",
+            _SIGNATURE_SETTING_KEY,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("[mailer] signature lookup failed: %s", e)
+        row = None
+
+    if row and row.get("value") is not None:
+        val = row["value"]
+        # JSONB stores anything; we only accept strings here. Bool/int/list
+        # would be a misuse from another tool — fall back to default.
+        if isinstance(val, str) and val.strip():
+            return val
+
+    return config.email_signature()
+
+
+async def set_signature(text: str) -> None:
+    """Persist a custom signature. Pass empty string to clear (revert to default).
+
+    Stored in the same ``settings`` table as everything else; the existing
+    ``PUT /api/settings/{key}`` endpoint also writes to this row, so the
+    settings UI can edit it directly without needing a dedicated endpoint.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        # Clearing → delete the row entirely so ``get_signature`` falls
+        # back to the config default. Storing an empty string would leave
+        # us in a weird middle state where the row exists but is blank.
+        await execute(
+            "DELETE FROM settings WHERE key = $1",
+            _SIGNATURE_SETTING_KEY,
+        )
+        return
+
+    await execute(
+        """
+        INSERT INTO settings (key, value) VALUES ($1, $2)
+        ON CONFLICT (key) DO UPDATE SET value = $2
+        """,
+        _SIGNATURE_SETTING_KEY, cleaned,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Manual send (now with attachments + signature)
+# --------------------------------------------------------------------------- #
+def _guess_content_type(filename: str, fallback: Optional[str] = None) -> tuple[str, str]:
+    """Return ``(maintype, subtype)`` for an attachment filename.
+
+    Uses the stdlib ``mimetypes`` module's guess. ``application/octet-stream``
+    is the safe fallback for anything we can't identify — most mail clients
+    will still let the recipient download it, they just won't preview it.
+    """
+    if fallback and "/" in fallback:
+        main, _, sub = fallback.partition("/")
+        if main and sub:
+            return main, sub
+
+    guessed, _enc = mimetypes.guess_type(filename or "")
+    if guessed and "/" in guessed:
+        main, _, sub = guessed.partition("/")
+        return main, sub
+    return "application", "octet-stream"
+
+
+def _attach_files(msg: EmailMessage, attachments: list[Attachment]) -> tuple[int, int]:
+    """Add attachments to ``msg``. Returns ``(count, total_bytes)``.
+
+    Caller is responsible for size validation BEFORE building the message
+    (we do that check at the API layer so the user gets a clean error
+    instead of an SMTP-level rejection mid-send).
+    """
+    count = 0
+    total = 0
+    for att in attachments:
+        if not att.content:
+            continue
+        maintype, subtype = _guess_content_type(att.filename, att.content_type)
+        msg.add_attachment(
+            att.content,
+            maintype=maintype,
+            subtype=subtype,
+            filename=att.filename or "attachment.bin",
+        )
+        count += 1
+        total += len(att.content)
+    return count, total
+
+
+def _validate_attachments(attachments: list[Attachment]) -> Optional[str]:
+    """Return an error string if attachments violate caps; None if OK."""
+    if not attachments:
+        return None
+    if len(attachments) > _MAX_ATTACHMENT_COUNT:
+        return (
+            f"Too many attachments ({len(attachments)}). "
+            f"Max is {_MAX_ATTACHMENT_COUNT}."
+        )
+    total = sum(len(a.content or b"") for a in attachments)
+    if total > _MAX_TOTAL_ATTACHMENT_BYTES:
+        mb = total / (1024 * 1024)
+        cap_mb = _MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)
+        return f"Attachments total {mb:.1f}MB; max is {cap_mb:.0f}MB."
+    return None
+
+
+def _apply_signature(body: str, signature: Optional[str]) -> str:
+    """Append the signature to the body with sane spacing.
+
+    If the user already typed something that looks like a sign-off
+    (line starts with ``—``, ``--``, ``Best,``, ``Thanks,``) we don't
+    add ours on top — that would produce two signatures and look spammy.
+    Detection is intentionally simple: we just check the last few
+    non-empty lines of the body for a matching prefix.
+    """
+    if not signature:
+        return body
+
+    body_clean = (body or "").rstrip()
+
+    # Look at the last ~5 non-empty lines for a sign-off marker.
+    tail_lines = [
+        line.strip()
+        for line in body_clean.splitlines()[-6:]
+        if line.strip()
+    ]
+    signoff_starts = ("—", "--", "best,", "thanks,", "cheers,", "regards,",
+                      "warmly,", "sincerely,")
+    for line in tail_lines:
+        if line.lower().startswith(signoff_starts):
+            # User has their own signoff already — leave it alone.
+            return body_clean
+
+    # Two newlines between body and signature so it visually separates.
+    return f"{body_clean}\n\n{signature.rstrip()}"
+
+
+async def send_manual_email(
+    *,
+    to: str,
+    subject: str,
+    body: str,
+    from_name: Optional[str] = None,
+    attachments: Optional[list[Attachment]] = None,
+    signature: Optional[str] = None,
+    use_signature: bool = True,
+) -> ManualSendResult:
+    """Send a one-off email through the configured SMTP server.
+
+    Args:
+        to: Single recipient address.
+        subject: Subject line (must be non-empty).
+        body: Plain-text body. The signature will be appended unless
+            ``use_signature=False`` or the body already contains a sign-off.
+        from_name: Display name shown in the From header.
+        attachments: Optional list of files to attach. Total size ≤ 15MB.
+        signature: Override the saved/default signature for this send.
+            Pass None (default) to use the saved one. Pass "" to send
+            without any signature regardless of ``use_signature``.
+        use_signature: If False, never append a signature even if one
+            exists. Useful for testing or for one-off "no sig please"
+            sends without losing the saved sig.
+
+    Differences from ``sender.send_one``:
+      * No tracking pixel injected.
+      * Not logged in the ``emails`` table (it's not cold outreach).
+      * Returns a clean ``ManualSendResult`` with a UI-friendly error
+        rather than raising.
+
+    Never raises — UI calls this from a button click and shouldn't
+    have to wrap it in error handling.
+    """
+    if not to or "@" not in to:
+        return ManualSendResult(ok=False, error="Recipient email looks invalid.")
+    if not subject.strip():
+        return ManualSendResult(ok=False, error="Subject is required.")
+    if not body.strip():
+        return ManualSendResult(ok=False, error="Body is required.")
+
+    attachments = attachments or []
+    err = _validate_attachments(attachments)
+    if err:
+        return ManualSendResult(ok=False, error=err)
+
+    try:
+        cfg = _smtp_cfg()
+    except SenderNotConfigured as e:
+        return ManualSendResult(ok=False, error=str(e))
+
+    use_ssl = _resolve_use_ssl(cfg)
+
+    # Determine which signature to apply, if any. The override semantics
+    # let the UI offer a per-send "Include signature" checkbox.
+    final_signature: Optional[str] = None
+    if use_signature:
+        if signature is not None:
+            # Caller explicitly passed a signature (could be empty string
+            # to mean "no sig for this one send"). Use exactly what they gave.
+            final_signature = signature.strip() or None
+        else:
+            final_signature = (await get_signature()).strip() or None
+
+    final_body = _apply_signature(body, final_signature)
+
+    domain = cfg["email"].split("@", 1)[-1] or "eluinstnt.local"
+    message_id = f"<{uuid.uuid4()}@{domain}>"
+    from_header = f"{from_name} <{cfg['email']}>" if from_name else cfg["email"]
+
+    msg = EmailMessage()
+    msg["From"] = from_header
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg["Reply-To"] = cfg["email"]
+    msg["Message-ID"] = message_id
+    msg.set_content(final_body)
+
+    attached_count, attached_bytes = _attach_files(msg, attachments)
+
+    try:
+        if use_ssl:
+            await aiosmtplib.send(
+                msg,
+                hostname=cfg["host"], port=cfg["port"],
+                use_tls=True, start_tls=False,
+                username=cfg["email"], password=cfg["password"],
+                timeout=60.0,         # bumped from 30s — uploads with attachments
+            )
+        else:
+            await aiosmtplib.send(
+                msg,
+                hostname=cfg["host"], port=cfg["port"],
+                start_tls=True,
+                username=cfg["email"], password=cfg["password"],
+                timeout=60.0,
+            )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[mailer] manual send failed: %s", e)
+        return ManualSendResult(ok=False, error=_short_err(e))
+
+    log.info(
+        "[mailer] manual email sent to %s (mid=%s, attached=%d, %d bytes)",
+        to, message_id, attached_count, attached_bytes,
+    )
+    return ManualSendResult(
+        ok=True, message_id=message_id,
+        attached_count=attached_count, attached_bytes=attached_bytes,
+    )

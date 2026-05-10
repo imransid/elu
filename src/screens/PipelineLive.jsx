@@ -1,0 +1,268 @@
+/**
+ * EluInstnt — Pipeline Live View
+ * Shows real-time progress of a running pipeline.
+ *
+ * Polling strategy: 1.5s while running, immediate one-shot refresh on
+ * terminal transitions, then the interval is cleared so we stop hammering
+ * the DB once the run is completed / cancelled / failed.
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { motion } from 'framer-motion';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Brain,
+  CheckCircle,
+  Filter,
+  Loader2,
+  Mail,
+  Search,
+  Send,
+  X,
+} from 'lucide-react';
+import { cancelPipeline, getPipelineRun } from '../api/client.js';
+
+const STAGES = [
+  { key: 'scraping', label: 'Scraping', icon: Search, color: 'var(--color-accent-blue)' },
+  { key: 'analyzing', label: 'Analyzing', icon: Brain, color: 'var(--color-brand-500)' },
+  { key: 'writing', label: 'Writing', icon: Mail, color: 'var(--color-accent-cyan)' },
+  { key: 'sending', label: 'Sending', icon: Send, color: 'var(--color-accent-green)' },
+];
+
+const TERMINAL = new Set(['completed', 'cancelled', 'failed']);
+const POLL_MS = 1500;
+
+export default function PipelineLive() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const [run, setRun] = useState(null);
+  const [leads, setLeads] = useState([]);
+  const [cancelling, setCancelling] = useState(false);
+
+  const fetchIdRef = useRef(0);
+  const fetchData = useCallback(async () => {
+    const myId = ++fetchIdRef.current;
+    try {
+      const data = await getPipelineRun(id);
+      if (myId !== fetchIdRef.current) return; // stale
+      setRun(data.run);
+      setLeads(data.leads || []);
+    } catch {
+      /* handled by axios interceptor */
+    }
+  }, [id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let interval;
+
+    const tick = async () => {
+      await fetchData();
+      if (cancelled) return;
+      // Stop polling once the run is terminal.
+      if (run && TERMINAL.has(run.status)) return;
+    };
+
+    tick(); // initial load
+    interval = setInterval(() => {
+      // If the run just reached a terminal state, clear the interval
+      // here so we don't issue yet another request.
+      if (run && TERMINAL.has(run.status)) {
+        clearInterval(interval);
+        return;
+      }
+      fetchData();
+    }, POLL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [fetchData, run?.status]);
+
+  const handleCancel = async () => {
+    setCancelling(true);
+    try {
+      await cancelPipeline(id);
+      await fetchData();
+    } catch {
+      /* ignore */
+    }
+    setCancelling(false);
+  };
+
+  const isRunning = run?.status === 'running';
+  const isTerminal = run ? TERMINAL.has(run.status) : false;
+  const currentStage = !run
+    ? 0
+    : run.emails_sent > 0 ? 3
+    : run.leads_analyzed > 0 ? 2
+    : run.leads_scraped > 0 ? 1
+    : 0;
+
+  return (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      style={{ height: '100%', display: 'flex', flexDirection: 'column', padding: '24px', gap: '20px' }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <button className="btn btn-ghost" onClick={() => navigate('/leads')} style={{ padding: '6px' }} aria-label="Back">
+            <ArrowLeft size={18} />
+          </button>
+          <div>
+            <h1 style={{ fontSize: '20px', fontWeight: 700, color: 'var(--color-text-primary)' }}>Pipeline #{id}</h1>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-tertiary)' }}>
+              {run ? `${run.location} — ${run.business_type}` : 'Loading…'}
+            </p>
+          </div>
+        </div>
+        {isRunning && (
+          <button className="btn btn-danger" onClick={handleCancel} disabled={cancelling}>
+            <X size={14} />
+            {cancelling ? 'Cancelling…' : 'Cancel'}
+          </button>
+        )}
+        {run?.status === 'completed' && <span className="badge badge-completed">✓ Completed</span>}
+        {run?.status === 'cancelled' && <span className="badge badge-cancelled">Cancelled</span>}
+        {run?.status === 'failed' && <span className="badge badge-bounced">Failed</span>}
+      </div>
+
+      {run?.status === 'failed' && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '10px',
+          padding: '14px 16px',
+          background: 'rgba(239,68,68,0.08)',
+          border: '1px solid rgba(239,68,68,0.3)',
+          borderRadius: 'var(--radius-lg)',
+          color: 'var(--color-text-primary)',
+        }}>
+          <AlertCircle size={16} style={{ color: '#ef4444', flexShrink: 0, marginTop: '1px' }} />
+          <div>
+            <div style={{ fontWeight: 600, fontSize: '13px', color: '#ef4444', marginBottom: '2px' }}>
+              Pipeline failed
+            </div>
+            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+              {run.error_message || 'An unexpected error occurred. Check the backend logs for details.'}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div style={{
+        display: 'flex',
+        gap: '4px',
+        padding: '16px 20px',
+        background: 'var(--color-surface-150)',
+        borderRadius: 'var(--radius-lg)',
+        border: '1px solid var(--color-surface-300)',
+      }}>
+        {STAGES.map((stage, idx) => {
+          const isActive = idx === currentStage && isRunning;
+          const isDone = idx < currentStage || run?.status === 'completed';
+          return (
+            <div key={stage.key} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+              <div style={{
+                width: 36, height: 36, borderRadius: '50%',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                background: isDone ? stage.color : isActive ? `${stage.color}33` : 'var(--color-surface-300)',
+                color: isDone ? 'white' : isActive ? stage.color : 'var(--color-text-muted)',
+              }}>
+                {isActive ? (
+                  <motion.div animate={{ rotate: 360 }} transition={{ repeat: Infinity, duration: 1, ease: 'linear' }}>
+                    <Loader2 size={18} />
+                  </motion.div>
+                ) : isDone ? (
+                  <CheckCircle size={18} />
+                ) : (
+                  <stage.icon size={18} />
+                )}
+              </div>
+              <span style={{
+                fontSize: '11px',
+                fontWeight: isActive ? 600 : 400,
+                color: isActive ? 'var(--color-text-primary)' : isDone ? stage.color : 'var(--color-text-muted)',
+              }}>
+                {stage.label}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+
+      <div style={{ display: 'flex', gap: '12px' }}>
+        {[
+          { label: 'Scraped', value: run?.leads_scraped || 0, color: 'var(--color-accent-blue)' },
+          {
+            label: 'Pruned',
+            value: run?.leads_dropped || 0,
+            color: 'var(--color-text-secondary)',
+            hint: 'Leads auto-removed because they had no website AND no email — nothing for us to act on.',
+            icon: Filter,
+          },
+          { label: 'Analyzed', value: run?.leads_analyzed || 0, color: 'var(--color-brand-500)' },
+          { label: 'Sent', value: run?.emails_sent || 0, color: 'var(--color-accent-green)' },
+        ].map((s) => (
+          <div
+            key={s.label}
+            className="glass-card"
+            style={{ flex: 1, textAlign: 'center' }}
+            title={s.hint || undefined}
+          >
+            <div style={{ fontSize: '28px', fontWeight: 700, color: s.color }}>{s.value}</div>
+            <div
+              style={{
+                fontSize: '11px',
+                color: 'var(--color-text-tertiary)',
+                marginTop: '2px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 4,
+              }}
+            >
+              {s.icon ? <s.icon size={11} /> : null}
+              {s.label}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ flex: 1, overflow: 'auto', borderRadius: 'var(--radius-lg)', border: '1px solid var(--color-surface-300)', background: 'var(--color-surface-100)' }}>
+        <table className="data-table">
+          <thead><tr><th>Business</th><th>Email</th><th>Phone</th><th>Website</th></tr></thead>
+          <tbody>
+            {leads.length === 0 ? (
+              <tr>
+                <td colSpan={4} style={{ textAlign: 'center', padding: '40px', color: 'var(--color-text-muted)' }}>
+                  {isRunning ? 'Waiting for leads…' : isTerminal ? 'No leads' : 'Loading…'}
+                </td>
+              </tr>
+            ) : leads.map((lead, idx) => (
+              <motion.tr
+                key={lead.id}
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                transition={{ delay: Math.min(idx * 0.02, 0.6) }}
+                onClick={() => navigate(`/leads/${lead.id}`)}
+                style={{ cursor: 'pointer' }}
+              >
+                <td style={{ fontWeight: 500, color: 'var(--color-text-primary)' }}>{lead.business_name}</td>
+                <td>{lead.email || '—'}</td>
+                <td>{lead.phone || '—'}</td>
+                <td style={{ fontSize: 12, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {lead.website || '—'}
+                </td>
+              </motion.tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </motion.div>
+  );
+}

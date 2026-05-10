@@ -1,0 +1,413 @@
+/**
+ * EluInstnt — Global Styles
+ * ==========================
+ * Dark mode first, Linear/Arc/Raycast inspired.
+ * Uses CSS custom properties for the design system.
+ */
+
+/* Tailwind v4 import */
+@import "tailwindcss";
+
+/* ==============================================
+   DESIGN TOKENS — Custom Properties
+   ============================================== */
+@theme {
+  /* --- Brand Colors --- */
+  --color-brand-50: #f0e7ff;
+  --color-brand-100: #d4bfff;
+  --color-brand-200: #b794ff;
+  --color-brand-300: #9b6aff;
+  --color-brand-400: #8446ff;
+  --color-brand-500: #6d28d9;     /* Primary brand — deep purple */
+  --color-brand-600: #5b21b6;
+  --color-brand-700: #4c1d95;
+  --color-brand-800: #3b1580;
+  --color-brand-900: #2e1065;
+
+  /* --- Accent Colors --- */
+  --color-accent-blue: #3b82f6;
+  --color-accent-green: #10b981;
+  --color-accent-amber: #f59e0b;
+  --color-accent-red: #ef4444;
+  --color-accent-cyan: #06b6d4;
+
+  /* --- Surface Colors (Dark Theme) --- */
+  --color-surface-0: #07070d;      /* Deepest background */
+  --color-surface-50: #0a0a14;     /* App background */
+  --color-surface-100: #0f0f1a;    /* Sidebar / panels */
+  --color-surface-150: #141422;    /* Card background */
+  --color-surface-200: #1a1a2e;    /* Elevated cards */
+  --color-surface-300: #24243a;    /* Borders, dividers */
+  --color-surface-400: #2e2e48;    /* Hover states */
+  --color-surface-500: #3a3a55;    /* Active states */
+
+  /* --- Text Colors --- */
+  --color-text-primary: #f0f0f5;
+  --color-text-secondary: #9d9db5;
+  --color-text-tertiary: #6b6b85;
+  --color-text-muted: #4a4a62;
+
+  /* --- Typography --- */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  /* --- Spacing --- */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+
+  /* --- Shadows --- */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --shadow-glow: 0 0 20px rgba(109, 40, 217, 0.15);
+}
+
+
+/* ==============================================
+   BASE STYLES
+   ============================================== */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html {
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--color-surface-50);
+  color: var(--color-text-primary);
+  overflow: hidden;                /* Prevent body scroll — app handles its own scrolling */
+  line-height: 1.5;
+}
+
+/* App-safe area for macOS traffic lights */
+.app-drag-region {
+  -webkit-app-region: drag;
+  height: 38px;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 9999;
+}
+
+/* Make interactive elements non-draggable */
+button, a, input, select, textarea,
+[role="button"], .no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* ==============================================
+   SCROLLBAR STYLING
+   ============================================== */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-surface-400);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-surface-500);
+}
+
+
+/* ==============================================
+   LAYOUT UTILITIES
+   ============================================== */
+
+.app-layout {
+  display: flex;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+.app-sidebar {
+  width: 240px;
+  min-width: 240px;
+  background: var(--color-surface-100);
+  border-right: 1px solid var(--color-surface-300);
+  display: flex;
+  flex-direction: column;
+  padding-top: 44px;              /* Below traffic lights */
+}
+
+.app-main {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-top: 44px;              /* Below drag region */
+}
+
+
+/* ==============================================
+   COMPONENT STYLES
+   ============================================== */
+
+/* --- Glass Card --- */
+.glass-card {
+  background: var(--color-surface-150);
+  border: 1px solid var(--color-surface-300);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  transition: all 0.2s ease;
+}
+
+.glass-card:hover {
+  border-color: var(--color-surface-400);
+  box-shadow: var(--shadow-md);
+}
+
+/* --- Buttons --- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  border: none;
+  transition: all 0.15s ease;
+  font-family: var(--font-sans);
+}
+
+.btn-primary {
+  background: var(--color-brand-500);
+  color: white;
+}
+
+.btn-primary:hover {
+  background: var(--color-brand-400);
+  box-shadow: var(--shadow-glow);
+}
+
+.btn-secondary {
+  background: var(--color-surface-300);
+  color: var(--color-text-primary);
+}
+
+.btn-secondary:hover {
+  background: var(--color-surface-400);
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+
+.btn-ghost:hover {
+  background: var(--color-surface-300);
+  color: var(--color-text-primary);
+}
+
+.btn-danger {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--color-accent-red);
+  border: 1px solid rgba(239, 68, 68, 0.2);
+}
+
+.btn-danger:hover {
+  background: rgba(239, 68, 68, 0.25);
+}
+
+/* --- Input Fields --- */
+.input {
+  width: 100%;
+  padding: 8px 12px;
+  background: var(--color-surface-200);
+  border: 1px solid var(--color-surface-300);
+  border-radius: var(--radius-md);
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-family: var(--font-sans);
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.input:focus {
+  border-color: var(--color-brand-500);
+  box-shadow: 0 0 0 3px rgba(109, 40, 217, 0.15);
+}
+
+.input::placeholder {
+  color: var(--color-text-muted);
+}
+
+/* --- Select Dropdown --- */
+.select {
+  appearance: none;
+  width: 100%;
+  padding: 8px 32px 8px 12px;
+  background: var(--color-surface-200);
+  border: 1px solid var(--color-surface-300);
+  border-radius: var(--radius-md);
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  outline: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239d9db5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+}
+
+.select:focus {
+  border-color: var(--color-brand-500);
+}
+
+/* --- Badge / Tag --- */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.badge-draft { background: rgba(109, 40, 217, 0.15); color: var(--color-brand-300); }
+.badge-sent { background: rgba(59, 130, 246, 0.15); color: var(--color-accent-blue); }
+.badge-opened { background: rgba(245, 158, 11, 0.15); color: var(--color-accent-amber); }
+.badge-replied { background: rgba(16, 185, 129, 0.15); color: var(--color-accent-green); }
+.badge-bounced { background: rgba(239, 68, 68, 0.15); color: var(--color-accent-red); }
+.badge-failed { background: rgba(239, 68, 68, 0.15); color: var(--color-accent-red); }
+.badge-running { background: rgba(6, 182, 212, 0.15); color: var(--color-accent-cyan); }
+.badge-completed { background: rgba(16, 185, 129, 0.15); color: var(--color-accent-green); }
+.badge-cancelled { background: rgba(245, 158, 11, 0.15); color: var(--color-accent-amber); }
+
+/* --- Table --- */
+.table-container {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.data-table th {
+  text-align: left;
+  padding: 10px 16px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--color-text-tertiary);
+  border-bottom: 1px solid var(--color-surface-300);
+  position: sticky;
+  top: 0;
+  background: var(--color-surface-100);
+  z-index: 1;
+}
+
+.data-table td {
+  padding: 12px 16px;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  border-bottom: 1px solid var(--color-surface-200);
+}
+
+.data-table tr:hover td {
+  background: var(--color-surface-200);
+  color: var(--color-text-primary);
+}
+
+.data-table tr {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+
+/* ==============================================
+   ANIMATIONS
+   ============================================== */
+
+@keyframes pulse-glow {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
+}
+
+@keyframes shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.animate-pulse-glow {
+  animation: pulse-glow 2s ease-in-out infinite;
+}
+
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-200) 25%,
+    var(--color-surface-300) 50%,
+    var(--color-surface-200) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.5s ease-in-out infinite;
+  border-radius: var(--radius-sm);
+}
+
+.quirlbot-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+}
+
+@media (max-width: 900px) {
+  .quirlbot-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.quirlbot-playbook-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+
+/* ==============================================
+   LEAFLET MAP OVERRIDES (dark theme)
+   ============================================== */
+.leaflet-container {
+  background: var(--color-surface-0) !important;
+}
+
+.leaflet-tile-pane {
+  filter: brightness(0.7) contrast(1.2) saturate(0.8);
+}
+
+.leaflet-control-zoom a {
+  background: var(--color-surface-200) !important;
+  color: var(--color-text-primary) !important;
+  border-color: var(--color-surface-300) !important;
+}
+
+.leaflet-control-attribution {
+  display: none !important;
+}
