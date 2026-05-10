@@ -23,6 +23,9 @@ Design:
 - Email enrichment uses the smart_enricher cascade (L1 httpx → L2
   browser render → L3 sitemap discovery → safe verification) so even
   JS-rendered agency sites yield a contact address.
+- Industry research (Phase 1) runs once per pipeline at Stage 1.7, with
+  a 30-day cache. Result is threaded through to the writer so emails
+  reference current trends rather than stale training data.
 """
 
 from __future__ import annotations
@@ -47,10 +50,14 @@ from workers.scraper import (
 )
 from workers.smart_enricher import smart_enrich
 from workers.writer import draft_email
+from workers import industry_researcher
 
 log = logging.getLogger("eluinstnt.pipeline")
 
 
+# Domains that look like a website but aren't crawlable / sendable.
+# A lead whose only "website" is one of these is effectively contactless.
+# Adding more here is the easiest way to filter additional junk URLs.
 _SOCIAL_HOSTS = frozenset({
     "facebook.com", "fb.com", "m.facebook.com",
     "instagram.com", "instagr.am",
@@ -62,12 +69,11 @@ _SOCIAL_HOSTS = frozenset({
     "linktr.ee", "beacons.ai", "lnk.bio",          # linktree-style aggregators
     "t.me", "telegram.me",
 })
- 
 
- 
+
 def _is_social_url(url: str | None) -> bool:
     """Return True if this URL is a social-media or aggregator page.
- 
+
     These aren't real websites — analyzer can't crawl them (login walls,
     JavaScript-only renders, etc.) and they don't carry an email contact.
     A lead whose only "website" is one of these is effectively contactless.
@@ -77,27 +83,26 @@ def _is_social_url(url: str | None) -> bool:
     s = str(url).strip().lower()
     if not s:
         return False
- 
+
     # Strip protocol so we get to the host. "https://www.facebook.com/p" → "www.facebook.com/p"
     if "://" in s:
         s = s.split("://", 1)[1]
- 
+
     # Host is everything before the first slash or query mark.
     host = s.split("/", 1)[0].split("?", 1)[0]
- 
+
     # Drop the leading www. if present so the lookup matches the canonical host.
     if host.startswith("www."):
         host = host[4:]
- 
+
     return host in _SOCIAL_HOSTS
- 
- 
+
+
 def _has_usable_website(url: str | None) -> bool:
     """Lead has a website that's worth crawling. Empty/social → False."""
     if not url or not str(url).strip():
         return False
     return not _is_social_url(url)
-
 
 
 # --------------------------------------------------------------------------- #
@@ -198,18 +203,18 @@ async def _save_enrichment(lead_id: int, result: EnrichmentResult) -> None:
 # --- stage 1.6 (drop dead-end leads) ------------------------------------- #
 async def _drop_contactless_leads(run_id: int) -> int:
     """Delete leads that are useless for outreach.
- 
+
     A lead is "useless" when ALL of these are true:
       * No email address on file (nowhere to send).
       * No website OR the only "website" is a social-media URL
         (nothing to analyze for personalization, and Facebook pages
         can't be crawled because they require login).
- 
+
     A lead with at least an email is KEPT — even with no website, we
     can still write a generic email. A lead with at least a real
     website is also KEPT — analyzer/research can mine it for an email
     and personalization signals.
- 
+
     Cascading FKs on website_analysis, emails, research_bundles
     clean up related rows automatically. The pipeline_runs counters
     leads_scraped / leads_dropped are kept in sync so the live UI
@@ -234,12 +239,12 @@ async def _drop_contactless_leads(run_id: int) -> int:
     ]
     if not victim_ids:
         return 0
- 
+
     await execute(
         "DELETE FROM leads WHERE id = ANY($1::int[])",
         victim_ids,
     )
- 
+
     # Keep the run's counters honest so the dashboard matches reality.
     await execute(
         """
@@ -481,6 +486,37 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
         except Exception as e:  # noqa: BLE001
             log.warning("[pipeline %s] contactless prune failed: %s", run_id, e)
 
+        # === Stage 1.7 — RESEARCH industry context (cached 30 days) =========
+        # Build (or fetch from cache) a structured brief about this
+        # business_type so emails reference current 2026 pain points and
+        # trends rather than generic Claude training data. This costs
+        # ~$0.05 once per industry per month — negligible compared to
+        # the per-lead writer cost. Failures are non-fatal: if research
+        # comes back None, the writer just skips the context block.
+        industry_brief = None
+        try:
+            industry_brief = await industry_researcher.get_industry_brief(business_type)
+            if industry_brief:
+                log.info(
+                    "[pipeline %s] industry brief ready for %r "
+                    "(researched %s, web=%s)",
+                    run_id, business_type,
+                    industry_brief.get("researched_at", "?"),
+                    industry_brief.get("used_web_search", False),
+                )
+            else:
+                log.info(
+                    "[pipeline %s] no industry brief for %r — "
+                    "emails will use generic context",
+                    run_id, business_type,
+                )
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "[pipeline %s] industry research failed: %s — continuing without",
+                run_id, e,
+            )
+            industry_brief = None
+
         # === Stage 2 — ANALYZE =============================================
         # Only analyze leads that have a website (skipping the rest is an
         # intentional optimization; the user can manually trigger later).
@@ -532,7 +568,7 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
                         run_id, lead["id"], e,
                     )
 
-                 # === Stage 3 — WRITE =======================================
+                # === Stage 3 — WRITE =======================================
                 # Don't bother drafting an email if we have no recipient.
                 # The contactless filter (stage 1.6) drops the truly hopeless
                 # leads, but we may still have leads with a real website but
@@ -559,13 +595,18 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
                         run_id, lead["id"], lead["business_name"],
                     )
                     continue
- 
+
+                # industry_brief threaded through so the writer can inject
+                # 2026 pain points / trends / pitch angles into its system
+                # prompt. Same brief used for every email in this run —
+                # cached at the pipeline level so we don't re-research.
                 draft = await draft_email(
                     business_name=lead["business_name"],
                     business_type=lead.get("business_type") or business_type,
                     city=lead.get("city"),
                     analysis=analysis,
                     bundle=bundle,
+                    industry_brief=industry_brief,
                 )
                 await _insert_draft(
                     lead["id"],

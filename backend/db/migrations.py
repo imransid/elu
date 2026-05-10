@@ -388,6 +388,17 @@ _MIGRATIONS: list[tuple[str, str]] = [
         ADD COLUMN IF NOT EXISTS whatsapp_message TEXT
         """,
     ),
+
+    (
+        "industry_research",
+        """
+        CREATE TABLE IF NOT EXISTS industry_research (
+            business_type   TEXT PRIMARY KEY,
+            brief           JSONB NOT NULL,
+            researched_at   TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+        """,
+    ),
 ]
 
 

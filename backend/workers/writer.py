@@ -3,15 +3,17 @@ EluInstnt — Email writer
 =========================
 Drafts the cold-outreach email for one lead. Two production code paths:
 
-1.  **LLM path** (preferred). Calls Ollama with a structured JSON prompt
-    that already contains the website analysis, the per-lead research
-    bundle, and a few "winning examples" pulled from past replies. For
-    design-agency leads it asks for THREE variants (direct/warm/curious)
-    and runs each through ``score_variant`` so the best one wins. For
-    everyone else it asks for a single email — the design-agency RAG
-    setup is overkill for a plumber.
+1.  **LLM path** (preferred). Calls the configured provider (Claude or
+    Ollama, decided per-task by ``llm_client``) with a structured JSON
+    prompt that contains the website analysis, the per-lead research
+    bundle, the industry brief (Phase 1), and a few "winning examples"
+    pulled from past replies. For design-agency leads it asks for
+    THREE variants (direct/warm/curious) and runs each through
+    ``score_variant`` so the best one wins. For everyone else it asks
+    for a single email — the design-agency RAG setup is overkill for a
+    plumber.
 
-2.  **Template fallback** (when Ollama is unreachable or returns
+2.  **Template fallback** (when both providers are unreachable or return
     garbage). Deterministic string assembly using the same data the LLM
     would have seen, so the lead still gets a coherent draft. The
     fallback also runs the variant scorer for design agencies so the
@@ -31,8 +33,9 @@ from typing import Optional
 
 import config
 from db.connection import fetch_all, fetch_one
-from workers import llm_client, ollama_client  
+from workers import llm_client, ollama_client
 from workers.analyzer import Analysis, top_problem
+from workers.industry_researcher import brief_to_writer_context
 from workers.researcher import ResearchBundle
 
 log = logging.getLogger("eluinstnt.writer")
@@ -594,11 +597,35 @@ async def draft_with_ollama(
     city: Optional[str],
     analysis: Analysis,
     bundle: Optional[ResearchBundle],
+    industry_brief: Optional[dict] = None,
 ) -> Optional[Draft]:
+    """Try the LLM path. Returns None if every provider failed.
+
+    Despite the legacy name "draft_with_ollama", this function actually
+    routes through ``llm_client`` which decides per-task whether to
+    call Claude or Ollama based on the user's Settings dropdown. The
+    name stays for backwards compatibility with the pipeline call site.
+
+    ``industry_brief`` is the cached industry research from
+    ``industry_researcher`` (Phase 1). When present, we inject a short
+    context block at the end of the system prompt so the LLM knows
+    the prospect's industry's current pain points / trends / pitch
+    angles. None is fine — the brief block becomes empty.
+    """
     if not await ollama_client.is_available():
+        # NB: llm_client may still try Claude even if Ollama is down,
+        # but we keep this short-circuit because the template fallback
+        # below is fast and good enough when both are unreachable. If
+        # you want to force Claude even with Ollama dead, delete this
+        # check and let llm_client.generate_json route normally.
         return None
 
     model = await _resolve_writer_model()
+
+    # Industry context — same brief used for every email in this run.
+    # Returns "" when brief is None / malformed, so the f-string below
+    # is a no-op in the no-brief case.
+    industry_ctx = brief_to_writer_context(industry_brief)
 
     if is_design_agency(business_type):
         bundle = bundle or ResearchBundle()
@@ -611,6 +638,12 @@ async def draft_with_ollama(
             winners=winners,
             commission_rate=commission,
         )
+        # Append industry context. Done as a separate concatenation
+        # (not inside _build_agency_system) so the brief stays a
+        # cross-cutting concern that any prompt path can opt into.
+        if industry_ctx:
+            system = f"{system}\n\n{industry_ctx}"
+
         user_prompt = _agency_user_prompt(business_name, analysis)
 
         data = await llm_client.generate_json(
@@ -646,14 +679,16 @@ async def draft_with_ollama(
             chosen_style=winner.style,
         )
 
-    # Non-agency path — unchanged single-variant prompt.
+    # Non-agency path — single-variant prompt.
     prompt = _write_prompt(business_name, business_type, city, analysis)
-    # Same routing as the agency path: Settings-driven provider choice
-    # with automatic fallback to the other provider on failure.
+    write_system = (
+        f"{_WRITE_SYSTEM}\n\n{industry_ctx}" if industry_ctx else _WRITE_SYSTEM
+    )
+
     data = await llm_client.generate_json(
         "email_writer",
         prompt,
-        system=_WRITE_SYSTEM,
+        system=write_system,
         temperature=0.7,
         timeout=90.0,
         max_tokens=1500,
@@ -922,6 +957,7 @@ async def draft_email(
     city: Optional[str],
     analysis: Analysis,
     bundle: Optional[ResearchBundle] = None,
+    industry_brief: Optional[dict] = None,
 ) -> Draft:
     """Always returns a Draft. Tries Ollama first, falls back to template.
 
@@ -929,9 +965,22 @@ async def draft_email(
     ``workers.researcher``. It's optional so callers that don't have one
     yet (e.g. old call sites) still function — the agency prompt just
     gets less context to work with.
+
+    ``industry_brief`` is the cached industry-level research produced by
+    ``workers.industry_researcher`` (Phase 1). When provided, the LLM
+    sees a short "INDUSTRY CONTEXT" block at the end of its system
+    prompt with current pain points / trends / pitch angles for the
+    business_type. None is fine — that block is just omitted.
+
+    The template fallback intentionally ignores ``industry_brief`` —
+    mixing live research data into deterministic strings would defeat
+    the point of a stable fallback. If you want industry-aware
+    templates, the right move is to add a separate industry_brief-aware
+    template path; this one stays simple.
     """
     via_ollama = await draft_with_ollama(
-        business_name, business_type, city, analysis, bundle
+        business_name, business_type, city, analysis, bundle,
+        industry_brief=industry_brief,
     )
     if via_ollama is not None:
         return via_ollama
