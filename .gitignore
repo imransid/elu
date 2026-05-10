@@ -142,4 +142,9 @@ $RECYCLE.BIN/
 *.tmp
 *.bak
 *.orig
-Archive.zip
+Archive.zip.env
+.env.*
+!.env.example
+*.zip
+node_modules/
+.DS_Store
