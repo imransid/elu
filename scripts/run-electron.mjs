@@ -45,24 +45,61 @@ if (next) {
   delete env.NODE_OPTIONS;
 }
 
-const child = spawn(electronPath, args, {
-  cwd: projectRoot,
-  stdio: 'inherit',
-  env,
-  windowsHide: false,
-});
+let child = null;
+let restarting = false;
 
-child.on('close', (code, signal) => {
-  if (code === null) {
-    console.error(electronPath, 'exited with signal', signal);
-    process.exit(1);
-  }
-  process.exit(code ?? 0);
-});
+function start() {
+  child = spawn(electronPath, args, {
+    cwd: projectRoot,
+    stdio: 'inherit',
+    env,
+    windowsHide: false,
+  });
+  child.on('close', (code, signal) => {
+    if (restarting) { restarting = false; start(); return; } // file-change restart
+    if (code === null) {
+      console.error(electronPath, 'exited with signal', signal);
+      process.exit(1);
+    }
+    process.exit(code ?? 0);
+  });
+}
+
+start();
+
+// Dev convenience: the Electron MAIN process does not hot-reload like the Vite
+// renderer, so new ipcMain handlers / preload changes need a full restart. Watch
+// the electron/ entry files and restart the main process automatically on change.
+import { watch } from 'node:fs';
+let restartTimer = null;
+for (const f of [
+  'main.js',
+  'ipc-handlers.js',
+  'preload.cjs',
+  'freezoner-ipc.js',
+  'freezoner-store.js',
+  'freezoner-settings.js',
+  'freezoner-ai.js',
+]) {
+  const p = join(projectRoot, 'electron', f);
+  if (!existsSync(p)) continue;
+  try {
+    watch(p, () => {
+      clearTimeout(restartTimer);
+      restartTimer = setTimeout(() => {
+        if (child && !child.killed) {
+          console.log('[run-electron] electron/ changed — restarting main process…');
+          restarting = true;
+          child.kill('SIGTERM');
+        }
+      }, 250);
+    });
+  } catch { /* watching is best-effort */ }
+}
 
 ['SIGINT', 'SIGTERM'].forEach((sig) => {
   process.on(sig, () => {
-    if (!child.killed) {
+    if (child && !child.killed) {
       child.kill(sig);
     }
   });

@@ -10,9 +10,11 @@
 
 import { app, BrowserWindow, globalShortcut } from 'electron';
 import { spawn } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { setupIpcHandlers } from './ipc-handlers.js';
+import { registerFreezonerIpc } from './freezoner-ipc.js';
 
 // __dirname equivalent for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -48,6 +50,16 @@ function startPythonBackend() {
 
   const backendDir = path.join(process.resourcesPath, 'backend');
 
+  // Conversation images (and other per-user data) live under userData so they
+  // survive app updates and aren't bundled into the read-only app resources.
+  // The Python backend reads ELU_USERDATA_DIR to locate the image store.
+  const userDataDir = app.getPath('userData');
+  try {
+    fs.mkdirSync(userDataDir, { recursive: true });
+  } catch (e) {
+    console.warn('[EluInstnt] Could not ensure userData dir:', e.message);
+  }
+
   console.log('[EluInstnt] Starting Python backend from:', backendDir);
 
   // Spawn uvicorn to run our FastAPI app
@@ -59,7 +71,7 @@ function startPythonBackend() {
     '--log-level', 'info'
   ], {
     cwd: backendDir,
-    env: { ...process.env },  // Pass through all env vars (including PATH)
+    env: { ...process.env, ELU_USERDATA_DIR: userDataDir },  // pass through + image store location
     stdio: ['pipe', 'pipe', 'pipe']
   });
 
@@ -133,10 +145,25 @@ function createWindow() {
     show: false,                     // Don't show until ready (avoids flicker)
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
-      contextIsolation: true,        // Security: isolate renderer from Node
-      nodeIntegration: false,        // Security: no Node in renderer
+      contextIsolation: true,            // Security: isolate renderer from Node
+      nodeIntegration: false,            // Security: no Node in renderer
+      nodeIntegrationInSubFrames: false, // Security: no Node in iframes (FIMA preview)
+      webSecurity: true,                 // keep same-origin policy on
       sandbox: false
     }
+  });
+
+  // --- Hardening for untrusted content (e.g. FIMA's AI-generated preview) ---
+  // The preview renders in a sandboxed <iframe srcdoc> (allow-scripts only, no
+  // allow-same-origin), but defend in depth at the window level too:
+  //  * deny any attempt to open a new window
+  //  * block navigation away from our own app (dev server / built index)
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const allowed = isDev
+      ? url.startsWith('http://localhost:5173')
+      : url.startsWith('file://');
+    if (!allowed) event.preventDefault();
   });
 
   // Load the app
@@ -208,6 +235,8 @@ app.whenReady().then(() => {
 
   // 4. Set up IPC handlers
   setupIpcHandlers();
+  // 4b. FreeZoner Conversations: filesystem store + AI brain (main-process only)
+  registerFreezonerIpc();
 
   // macOS: re-create window when dock icon is clicked
   app.on('activate', () => {
