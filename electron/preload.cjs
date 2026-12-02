@@ -51,6 +51,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Open a local folder/file (e.g. a generated FIMA project) in Finder/Explorer
   revealPath: (targetPath) => ipcRenderer.invoke('reveal-path', targetPath),
 
+  // Open an external http/https URL in the user's real browser (e.g. the
+  // AutoPP LinkedIn/Facebook OAuth login). Returns { ok, error }.
+  openExternal: (url) => ipcRenderer.invoke('open-external', url),
+
   // --- Notifications ---
   // Show native desktop notification
   showNotification: (title, body) =>

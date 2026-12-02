@@ -20,14 +20,18 @@ API layer translates into a 400 with a friendly message (no stack trace).
 from __future__ import annotations
 
 import html
+import logging
 import os
 import secrets
 import uuid
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Optional
+from urllib.parse import urlparse
 
 import aiosmtplib
+
+log = logging.getLogger("eluinstnt.sender")
 
 
 class SenderNotConfigured(RuntimeError):
@@ -74,6 +78,22 @@ def is_configured() -> bool:
         return False
 
 
+def _public_base_ok(base: str) -> bool:
+    """True only when the tracking/unsubscribe base is a real, reachable-from-the-
+    internet https host. RFC 8058 one-click unsubscribe REQUIRES https, and an
+    http/localhost pixel just ships a broken-image tell to the recipient. The default
+    base (http://127.0.0.1:8000) is a dev placeholder, so we must not emit the pixel
+    or the one-click header until the operator points PUBLIC_TRACKING_BASE_URL at a
+    real https endpoint."""
+    b = (base or "").strip().lower()
+    if not b.startswith("https://"):
+        return False
+    host = urlparse(b).hostname or ""
+    if host in ("127.0.0.1", "localhost", "0.0.0.0", "::1", ""):
+        return False
+    return not host.endswith(".local")
+
+
 # --------------------------------------------------------------------------- #
 # Body rendering
 # --------------------------------------------------------------------------- #
@@ -106,6 +126,11 @@ def build_message(
     tracking_pixel_url: Optional[str],
     reply_to: Optional[str] = None,
     message_id: Optional[str] = None,
+    in_reply_to: Optional[str] = None,
+    references: Optional[str] = None,
+    list_unsubscribe: Optional[str] = None,
+    one_click_unsubscribe: bool = False,
+    plaintext_only: bool = False,
 ) -> EmailMessage:
     msg = EmailMessage()
     msg["From"] = sender
@@ -115,8 +140,30 @@ def build_message(
         msg["Reply-To"] = reply_to
     if message_id:
         msg["Message-ID"] = message_id
+    # One-click unsubscribe (RFC 8058) — required by Gmail/Yahoo/Microsoft
+    # for any sizeable sender and a strong deliverability signal even at
+    # low volume. List-Unsubscribe carries an https endpoint (and a mailto
+    # fallback); List-Unsubscribe-Post lets the mailbox provider POST the
+    # opt-out for the user without leaving their inbox.
+    if list_unsubscribe:
+        msg["List-Unsubscribe"] = list_unsubscribe
+        if one_click_unsubscribe:
+            msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+    # Threading headers — set on follow-up touches so mail clients group
+    # them under the original cold email instead of showing N separate
+    # messages. References should list the whole chain; In-Reply-To points
+    # at the immediately-preceding message.
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+    if references:
+        msg["References"] = references
 
     msg.set_content(plaintext)
+    # Plaintext-only cold sends: skip the HTML alternative entirely. A single-part
+    # text/plain email reads as a real person's note (not a multipart/HTML blast) and
+    # can't carry a pixel — the right shape when open-tracking is off / not possible.
+    if plaintext_only:
+        return msg
     html_body = _plaintext_to_html(plaintext)
     if tracking_pixel_url:
         html_body = _with_tracking_pixel(html_body, tracking_pixel_url)
@@ -133,16 +180,50 @@ async def send_email(
     subject: str,
     body: str,
     from_name: Optional[str] = None,
+    in_reply_to: Optional[str] = None,
+    references: Optional[str] = None,
+    track_open: bool = True,
+    plaintext_only: Optional[bool] = None,
 ) -> SendResult:
     """
-    Send a single email via Gmail SMTP. Returns the Message-ID used and
-    the tracking pixel ID inserted into the HTML alt-body.
+    Send a single email via Gmail SMTP. Returns the Message-ID used and, when open
+    tracking actually shipped, the tracking pixel ID (empty string otherwise).
     Raises ``SenderNotConfigured`` or aiosmtplib.SMTPException on failure.
+
+    ``in_reply_to`` / ``references`` are the threading headers used by the
+    follow-up scheduler so subsequent touches land in the same mail thread
+    as the original cold email. Both are full Message-IDs (``<...>``).
+
+    ``track_open`` — when False, NO pixel is generated or shipped (the "Track open"
+    toggle now takes effect on the wire, not just in the DB). Open tracking is also
+    force-disabled when the tracking base isn't a public https host, since a
+    localhost pixel is a broken-image deliverability tell.
+
+    ``plaintext_only`` — send a single-part text/plain email (no HTML). Defaults to
+    "on whenever we aren't shipping a pixel", so a non-tracked cold email goes out as
+    a clean plaintext note instead of a multipart/HTML blast. Pass True/False to force.
     """
     cfg = _cfg()
 
-    pixel_id = secrets.token_urlsafe(16)
-    pixel_url = f"{cfg['tracking_base']}/t/{pixel_id}.gif"
+    # Only track opens / emit one-click unsubscribe when the base is a real https
+    # endpoint. Otherwise a hidden pixel + an invalid (http) List-Unsubscribe-Post
+    # header both quietly hurt deliverability for zero benefit.
+    base_ok = _public_base_ok(cfg["tracking_base"])
+    if track_open and not base_ok:
+        log.warning(
+            "[sender] PUBLIC_TRACKING_BASE_URL=%r is not a public https URL — "
+            "sending WITHOUT the open-tracking pixel (set a real https endpoint to "
+            "enable open tracking + one-click unsubscribe).",
+            cfg["tracking_base"],
+        )
+    effective_track = bool(track_open and base_ok)
+
+    # Default: send plaintext-only whenever we aren't shipping a tracking pixel.
+    if plaintext_only is None:
+        plaintext_only = not effective_track
+
+    pixel_id = secrets.token_urlsafe(16) if effective_track else ""
+    pixel_url = f"{cfg['tracking_base']}/t/{pixel_id}.gif" if effective_track else None
 
     # Gmail uses its own Message-ID on delivery, but we set one so our
     # DB has something to match replies against via In-Reply-To / References.
@@ -150,6 +231,25 @@ async def send_email(
     message_id = f"<{uuid.uuid4()}@{domain}>"
 
     from_header = f"{from_name} <{cfg['email']}>" if from_name else cfg["email"]
+
+    # Unsubscribe headers. Always offer a mailto opt-out (valid everywhere). Add
+    # the RFC 8058 https one-click variant ONLY when the base is a real https host —
+    # a signed token so /u can suppress the recipient with no DB lookup. Best-effort:
+    # if the secret layer isn't importable we fall back to mailto-only.
+    mailto = f"mailto:{cfg['email']}?subject=unsubscribe"
+    list_unsubscribe = f"<{mailto}>"
+    one_click = False
+    if base_ok:
+        try:
+            from security import make_unsub_token
+
+            token = make_unsub_token(to)
+            if token:
+                unsub_url = f"{cfg['tracking_base']}/u?t={token}"
+                list_unsubscribe = f"<{unsub_url}>, <{mailto}>"
+                one_click = True
+        except Exception:  # noqa: BLE001
+            list_unsubscribe = f"<{mailto}>"
 
     msg = build_message(
         sender=from_header,
@@ -159,6 +259,11 @@ async def send_email(
         tracking_pixel_url=pixel_url,
         reply_to=cfg["email"],
         message_id=message_id,
+        in_reply_to=in_reply_to,
+        references=references,
+        list_unsubscribe=list_unsubscribe,
+        one_click_unsubscribe=one_click,
+        plaintext_only=plaintext_only,
     )
 
     await aiosmtplib.send(

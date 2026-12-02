@@ -43,7 +43,37 @@ pydantic-settings==2.5.0   # Settings management with .env support
 # Add inside the "--- AI / LLM ---" section:
 anthropic>=0.40.0          # Claude API client (only used when task → claude)
 
- 
+# --- Security ---
+cryptography>=42.0.0       # Fernet (AES-128) encryption for API keys at rest
+
+
 # Excel import / export
 openpyxl>=3.1.0       # leads_io.export_leads_to_xlsx + import_leads_from_xlsx
- 
+
+# --- CRM Sheet Sync (Google Sheets) ---
+gspread>=6.0.0        # Google Sheets read/write (crm_sync)
+google-auth>=2.30.0   # Service-account auth for gspread
+
+# --- AutoPP visuals ---
+# Pillow renders the branded hook-card (workers/autopp/images.py). HTTP for
+# research/Pexels/Make/LinkedIn/Meta reuses httpx (already listed above).
+Pillow>=10.0.0
+
+# --- FreeZoner CV extraction ---
+# PyMuPDF (fitz) is the layout-aware PDF text extractor (handles two-column CVs
+# far better than bare pypdf). pytesseract OCRs scanned/image-only PDFs as a
+# fallback; it needs the system `tesseract` binary too (brew install tesseract /
+# apt-get install tesseract-ocr). Both are imported defensively, so extraction
+# degrades gracefully if they're missing.
+PyMuPDF>=1.24.0
+pytesseract>=0.3.10
+
+# --- Lead source: Overture Maps Places ---
+# DuckDB queries the free Overture Places GeoParquet straight over S3
+# (httpfs), filtered to the search bbox, as a third lead source alongside
+# Google Maps + OpenStreetMap (workers/overture_scraper.py). Imported
+# defensively — if it's not installed the Overture source is simply skipped
+# and the pipeline runs on the other two sources.
+duckdb>=1.1.0
+dnspython>=2.6
+phonenumbers>=8.13

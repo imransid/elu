@@ -1,0 +1,83 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { font: 12px -apple-system, system-ui, sans-serif; margin: 0; padding: 16px; color: #222; }
+      h3 { margin: 0 0 6px; font-size: 13px; }
+      p { margin: 0 0 12px; color: #666; line-height: 1.5; }
+      button { width: 100%; height: 36px; border: none; border-radius: 8px; background: #0d99ff; color: #fff;
+        font-weight: 600; font-size: 13px; cursor: pointer; }
+      button:disabled { opacity: .5; cursor: default; }
+      .status { margin-top: 12px; font-size: 11.5px; color: #666; min-height: 16px; }
+      .err { color: #d33; }
+    </style>
+  </head>
+  <body>
+    <h3>FimaOP Export</h3>
+    <p>Select one or more frames, then export a <b>.fimaop.json</b> bundle (node tree + real images +
+       2x renders). No Figma API, no token — works offline.</p>
+    <button id="go">Export selected frame(s)</button>
+    <div class="status" id="status"></div>
+
+    <script>
+      const statusEl = document.getElementById("status");
+      const goBtn = document.getElementById("go");
+
+      // Uint8Array (sent as a plain number[]) -> base64, in chunks to avoid arg limits.
+      function toB64(arr) {
+        let s = "";
+        const CH = 0x8000;
+        for (let i = 0; i < arr.length; i += CH) {
+          s += String.fromCharCode.apply(null, arr.slice(i, i + CH));
+        }
+        return btoa(s);
+      }
+
+      goBtn.onclick = () => {
+        statusEl.textContent = "Serializing selection…";
+        statusEl.className = "status";
+        goBtn.disabled = true;
+        parent.postMessage({ pluginMessage: { type: "export" } }, "*");
+      };
+
+      onmessage = (event) => {
+        const msg = event.data.pluginMessage;
+        if (!msg) return;
+        if (msg.type === "error") {
+          statusEl.textContent = msg.message;
+          statusEl.className = "status err";
+          goBtn.disabled = false;
+          return;
+        }
+        if (msg.type === "bundle") {
+          statusEl.textContent = "Encoding assets…";
+          const images = {};
+          for (const k in msg.images) images[k] = toB64(msg.images[k]);
+          const renders = {};
+          for (const k in msg.renders) renders[k] = toB64(msg.renders[k]);
+
+          const bundle = {
+            schema: "fimaop-export-v1",
+            fileName: msg.fileName,
+            exportedAt: new Date().toISOString(),
+            frames: msg.frames,
+            images,   // imageHash -> base64 PNG/JPG bytes
+            renders,  // frameId   -> base64 2x PNG
+          };
+          const blob = new Blob([JSON.stringify(bundle)], { type: "application/json" });
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          const safe = (msg.fileName || "figma-export").replace(/[^a-z0-9_-]+/gi, "-");
+          a.download = safe + ".fimaop.json";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          statusEl.textContent = "Downloaded " + a.download + " (" + msg.frames.length + " frame(s)).";
+          goBtn.disabled = false;
+          parent.postMessage({ pluginMessage: { type: "done", count: msg.frames.length } }, "*");
+        }
+      };
+    </script>
+  </body>
+</html>

@@ -34,6 +34,7 @@ import asyncio
 import logging
 from typing import Optional
 
+import config
 from db.connection import execute, fetch_all, fetch_one
 from workers import bulk_sender, registry
 from workers import researcher as research_worker
@@ -47,8 +48,11 @@ from workers.scraper import (
     ScraperError,
     iter_with_delay,
     scrape_all_sources,
+    website_dedupe_host,
 )
 from workers.smart_enricher import smart_enrich
+from workers.signals import detect_signals
+from workers.strategist import decide_strategy
 from workers.writer import draft_email
 from workers import industry_researcher
 
@@ -144,21 +148,98 @@ async def _should_stop(run_id: int) -> bool:
 
 
 # --- stage 1 (scrape) ----------------------------------------------------- #
-async def _insert_lead(run_id: int, biz: OsmBusiness, business_type: str) -> int:
-    # biz.source tracks provenance per-row: "google_maps" vs "openstreetmap".
-    # We persist it verbatim so analytics/dedupe downstream can filter by
-    # source without having to re-scrape.
+# Canonical business_type value sent by the "Software / App-Dev Companies"
+# option on the New Pipeline screen (see MapPicker SOFTWARE_TYPE.value and
+# scraper.BUSINESS_TYPE_FILTERS). Leads from such a run get is_software_lead
+# set so they can be separated regardless of business_type wording.
+_SOFTWARE_BUSINESS_TYPE = "software company"
+
+
+def _is_software_business_type(business_type: str) -> bool:
+    return (business_type or "").strip().lower() == _SOFTWARE_BUSINESS_TYPE
+
+
+def _phone_suffix(phone: Optional[str]) -> str:
+    """Last 8 digits of a phone (absorbs country-code drift across sources).
+
+    Same rule as scraper._dedupe_keys: 9 never matched 8-digit national
+    numbers against their +CC form.
+    """
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    return digits[-8:] if len(digits) >= 8 else ""
+
+
+async def _find_duplicate_lead(biz: OsmBusiness) -> Optional[int]:
+    """Return the id of an existing lead that is the same business, else None.
+
+    Cross-run dedup: a business already in the DB (from any earlier pipeline
+    run or an import) shouldn't be inserted again. We match on the two
+    strongest B2B keys (website host and phone, last 8 digits), which is
+    conservative enough to avoid false merges of distinct businesses.
+    Shared hosts (facebook.com, linktr.ee, …) are not an identity: keying on
+    them made every Facebook-only business a "duplicate" of the first one.
+    """
+    host = website_dedupe_host(biz.website)
+    phone = _phone_suffix(biz.phone)
+    if not host and not phone:
+        return None
+    row = await fetch_one(
+        r"""
+        SELECT id FROM leads
+         WHERE ($1 <> '' AND website ILIKE '%' || $1 || '%')
+            OR ($2 <> '' AND regexp_replace(COALESCE(phone, ''), '\D', '', 'g') LIKE '%' || $2)
+         LIMIT 1
+        """,
+        host, phone,
+    )
+    return int(row["id"]) if row else None
+
+
+async def _dedupe_enabled() -> bool:
+    """Whether to skip scraped businesses already present in the DB.
+
+    Default on (cross-run dedup keeps the leads table clean). A user who
+    wants to force a fresh re-scrape of the same area can set the
+    ``dedupe_across_runs`` setting to false.
+    """
+    try:
+        row = await fetch_one("SELECT value FROM settings WHERE key='dedupe_across_runs'")
+    except Exception:  # noqa: BLE001
+        return True
+    if not row:
+        return True
+    val = row["value"]
+    return val if isinstance(val, bool) else str(val).strip().lower() not in ("false", "0", '"false"')
+
+
+async def _insert_lead(
+    run_id: int, biz: OsmBusiness, business_type: str, *, dedupe: bool = True
+) -> int:
+    # biz.source tracks provenance per-row: "google_maps" / "openstreetmap" /
+    # "overture". We persist it verbatim so analytics/dedupe downstream can
+    # filter by source without having to re-scrape.
+    if dedupe:
+        dup = await _find_duplicate_lead(biz)
+        if dup:
+            log.info(
+                "[pipeline %s] skipping duplicate of lead %s (%s)",
+                run_id, dup, biz.name,
+            )
+            return 0
     row = await fetch_one(
         """
         INSERT INTO leads (
-            business_name, website, phone, email, address,
-            country, city, business_type, source, pipeline_run_id
+            business_name, website, phone, whatsapp, linkedin_url,
+            facebook_url, twitter_url, email, address,
+            country, city, business_type, is_software_lead, source, pipeline_run_id
         )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
         RETURNING id
         """,
-        biz.name, biz.website, biz.phone, biz.email, biz.address,
+        biz.name, biz.website, biz.phone, biz.whatsapp, biz.linkedin,
+        biz.facebook, biz.twitter, biz.email, biz.address,
         biz.country, biz.city, business_type,
+        _is_software_business_type(business_type),
         biz.source or "openstreetmap",
         run_id,
     )
@@ -171,6 +252,74 @@ async def _bump(run_id: int, column: str) -> None:
         f"UPDATE pipeline_runs SET {column} = {column} + 1 WHERE id = $1",
         run_id,
     )
+
+
+# --- stage 2.6 (intent signals) ------------------------------------------- #
+async def _detect_and_save_signals(
+    lead_id: int, business_name: str, website: Optional[str]
+) -> dict:
+    """Detect free intent signals (hiring / tech / news) and persist them.
+
+    Returns the signals dict so the writer can open the email on the
+    strongest one. Best-effort: detect_signals never raises, and a DB
+    failure here must not block the draft, so we swallow and return {}.
+    """
+    try:
+        signals = await detect_signals(business_name, website)
+    except Exception as e:  # noqa: BLE001 — detect_signals shouldn't raise, belt-and-braces
+        log.warning("[pipeline] signal detection crashed for lead %s: %s", lead_id, e)
+        return {}
+    try:
+        await execute(
+            "UPDATE leads SET signals = $2, signal_score = $3 WHERE id = $1",
+            lead_id, signals, int(signals.get("score") or 0),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[pipeline] could not persist signals for lead %s: %s", lead_id, e)
+    return signals
+
+
+# --- stage 2.7 (outreach strategy) ---------------------------------------- #
+async def _deep_research_enabled() -> bool:
+    """Whether the strategist should do LIVE per-lead web research (Claude
+    Code, WebSearch/WebFetch). Off by default — it's slower per lead — and
+    a no-op unless the strategist engine resolves to Claude Code."""
+    try:
+        row = await fetch_one("SELECT value FROM settings WHERE key='outreach_deep_research'")
+    except Exception:  # noqa: BLE001
+        return False
+    if not row:
+        return False
+    val = row["value"]
+    return val if isinstance(val, bool) else str(val).strip().lower() in ("true", "1", '"true"')
+
+
+async def _strategize_and_save(
+    lead_id: int, business_name: str, business_type: str, city, website,
+    analysis, bundle, signals, *, is_software_lead: bool, deep_web: bool,
+) -> dict:
+    """Decide what email this lead needs (Stage 2.7) and persist it.
+
+    Best-effort: decide_strategy never raises; a DB failure must not block the
+    draft, so we swallow and still return the strategy so the writer uses it.
+    """
+    try:
+        strategy = await decide_strategy(
+            business_name=business_name, business_type=business_type, city=city,
+            website=website, analysis=analysis, bundle=bundle, signals=signals,
+            is_software_lead=is_software_lead, deep_web=deep_web,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[pipeline] strategy decision crashed for lead %s: %s", lead_id, e)
+        return {}
+    try:
+        await execute(
+            "UPDATE leads SET outreach_strategy = $2 WHERE id = $1",
+            lead_id, strategy,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[pipeline] could not persist strategy for lead %s: %s", lead_id, e)
+    return strategy
 
 
 # --- stage 1.5 (email enrichment) ---------------------------------------- #
@@ -230,6 +379,8 @@ async def _drop_contactless_leads(run_id: int) -> int:
           FROM leads
          WHERE pipeline_run_id = $1
            AND (email IS NULL OR TRIM(email) = '')
+           AND (phone IS NULL OR TRIM(phone) = '')
+           AND (whatsapp IS NULL OR TRIM(whatsapp) = '')
         """,
         run_id,
     )
@@ -333,24 +484,35 @@ async def _backfill_contacts(
     lead_id: int,
     emails: list[str],
     phones: list[str],
+    socials: dict | None = None,
 ) -> None:
-    """Fill in lead.email / lead.phone from the analyzer's extraction.
+    """Fill in lead.email / lead.phone / social URLs from the analyzer's extraction.
 
     Only overwrites columns that are currently NULL or blank so we never
-    clobber richer data that came from OSM or the smart enricher.
+    clobber richer data that came from OSM, the smart enricher, or an import.
     """
     email = emails[0] if emails else None
     phone = phones[0] if phones else None
-    if not email and not phone:
+    socials = socials or {}
+    company_linkedin = socials.get("company_linkedin")
+    linkedin_url = socials.get("linkedin_url")
+    facebook_url = socials.get("facebook_url")
+    twitter_url = socials.get("twitter_url")
+    if not any([email, phone, company_linkedin, linkedin_url, facebook_url, twitter_url]):
         return
     await execute(
         """
         UPDATE leads
-           SET email = COALESCE(NULLIF(email, ''), $2),
-               phone = COALESCE(NULLIF(phone, ''), $3)
+           SET email            = COALESCE(NULLIF(email, ''), $2),
+               phone            = COALESCE(NULLIF(phone, ''), $3),
+               company_linkedin = COALESCE(NULLIF(company_linkedin, ''), $4),
+               linkedin_url     = COALESCE(NULLIF(linkedin_url, ''), $5),
+               facebook_url     = COALESCE(NULLIF(facebook_url, ''), $6),
+               twitter_url      = COALESCE(NULLIF(twitter_url, ''), $7)
          WHERE id = $1
         """,
         lead_id, email, phone,
+        company_linkedin, linkedin_url, facebook_url, twitter_url,
     )
 
 
@@ -418,6 +580,53 @@ async def _is_auto_send_enabled() -> bool:
 # --------------------------------------------------------------------------- #
 # Pipeline
 # --------------------------------------------------------------------------- #
+# --- stage 1.65 (realness score) ----------------------------------------- #
+async def _score_realness(run_id: int, region: str | None) -> int:
+    """Compute + persist a 0-100 realness score per lead — the "is this a real
+    business, not fake/parked" signal — from the cheap data we already have
+    (email verification, website liveness, phone validity, multi-source). Also
+    backfills the long-dead ``email_verification_status`` column. Best-effort."""
+    import asyncio
+    from workers import realness
+    # NOTE: the leads column is pipeline_run_id (schema.sql), NOT run_id.
+    rows = await fetch_all(
+        "SELECT id, email, email_metadata, website, phone, source FROM leads WHERE pipeline_run_id = $1",
+        run_id,
+    )
+    scored = 0
+    # Bound the per-lead website-liveness fetch: score leads CONCURRENTLY with a small
+    # semaphore so a 300-lead run can't serialize into tens of minutes of HTTP GETs.
+    sem = asyncio.Semaphore(10)
+
+    async def _one(row):
+        nonlocal scored
+        async with sem:
+            try:
+                res = await realness.compute_lead_realness(dict(row), region=region)
+                conf = {"valid": 90, "risky": 50, "unknown": 30, "invalid": 5}.get(res.get("email_status"))
+                await execute(
+                    """
+                    UPDATE leads
+                       SET realness_score = $2,
+                           realness_factors = $3,
+                           email_verification_status = COALESCE(email_verification_status, $4),
+                           email_verification_confidence = COALESCE(email_verification_confidence, $5)
+                     WHERE id = $1
+                    """,
+                    row["id"], res["score"],
+                    {"band": res["band"], "factors": res["factors"]},
+                    res.get("email_status"), conf,
+                )
+                scored += 1
+            except Exception as e:  # noqa: BLE001 — one lead failing never aborts scoring
+                log.debug("[pipeline] realness score failed for lead %s: %s", row.get("id"), e)
+
+    await asyncio.gather(*(_one(r) for r in rows))
+    if scored:
+        log.info("[pipeline %s] scored realness for %d leads", run_id, scored)
+    return scored
+
+
 async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
     log.info("[pipeline %s] starting: %s / %s", run_id, location, business_type)
 
@@ -429,21 +638,32 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
         loc, businesses = await scrape_all_sources(
             location_query=location, business_type=business_type, max_results=300,
         )
+        sources_note = f" Sources: {loc.source_summary}." if loc.source_summary else ""
         if not businesses:
             log.info("[pipeline %s] no businesses for %s in %s",
                      run_id, business_type, loc.display_name)
-            await _mark_status(run_id, "completed", finish=True)
+            await _mark_status(
+                run_id, "completed", finish=True,
+                error_message=(
+                    f'No "{business_type}" businesses found in {loc.display_name}.'
+                    f"{sources_note} Try a nearby city or another business type."
+                ),
+            )
             return
 
         min_s, max_s = await _scrape_delay_bounds()
+        dedupe = await _dedupe_enabled()
 
         lead_ids: list[int] = []
+        skipped_dupes = 0
         async for biz in iter_with_delay(businesses, min_s, max_s):
             if await _should_stop(run_id):
                 log.info("[pipeline %s] cancelled mid-scrape", run_id)
                 return
             try:
-                lead_id = await _insert_lead(run_id, biz, business_type)
+                lead_id = await _insert_lead(run_id, biz, business_type, dedupe=dedupe)
+                if not lead_id:
+                    skipped_dupes += 1
                 if lead_id:
                     lead_ids.append(lead_id)
                     await _bump(run_id, "leads_scraped")
@@ -485,6 +705,35 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
                 )
         except Exception as e:  # noqa: BLE001
             log.warning("[pipeline %s] contactless prune failed: %s", run_id, e)
+
+        # A run that scraped businesses but kept none used to just say
+        # "completed" with zero leads. Record why, for the live screen.
+        scrape_note: Optional[str] = None
+        kept = await fetch_one(
+            "SELECT count(*) AS n FROM leads WHERE pipeline_run_id = $1", run_id,
+        )
+        if not (kept and kept["n"]):
+            found = len(businesses)
+            if skipped_dupes >= found:
+                scrape_note = (
+                    f"All {found} businesses found are already in your leads "
+                    f"from earlier runs.{sources_note}"
+                )
+            else:
+                scrape_note = (
+                    f"Found {found} businesses, but none had a website, email or "
+                    f"phone to reach them, so they were dropped.{sources_note}"
+                )
+
+        # === Stage 1.65 — REALNESS SCORE (real business, not fake/parked?) ==
+        # Blend the cheap signals we already have (email verification, website
+        # liveness, phone validity, multi-source corroboration) into a 0-100
+        # realness_score the user can trust and filter on. Best-effort.
+        try:
+            region = (getattr(loc, "country_code", None) or "").upper() or None
+            await _score_realness(run_id, region)
+        except Exception as e:  # noqa: BLE001 — scoring never blocks the run
+            log.warning("[pipeline %s] realness scoring failed: %s", run_id, e)
 
         # === Stage 1.7 — RESEARCH industry context (cached 30 days) =========
         # Build (or fetch from cache) a structured brief about this
@@ -531,6 +780,17 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
             lead_ids,
         )
 
+        # Read the deep-web-research toggle once for the whole run (per-lead
+        # live web research is the slow, opt-in power mode of the strategist).
+        deep_web = await _deep_research_enabled()
+
+        # Run-scoped state so the writer keeps subjects/openers varied across the
+        # whole batch (kills the "300 emails, one skeleton" mass-mail fingerprint).
+        # The write loop below is serial, so a plain dict is race-free.
+        batch_state: dict = {}
+        # Budget for the expensive live-web-research path this run (hottest leads only).
+        deep_used = 0
+
         for lead in rows:
             if await _should_stop(run_id):
                 log.info("[pipeline %s] cancelled mid-analyze", run_id)
@@ -547,6 +807,7 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
                     lead["id"],
                     analysis.extracted_emails,
                     analysis.extracted_phones,
+                    analysis.extracted_socials,
                 )
                 await _bump(run_id, "leads_analyzed")
 
@@ -565,6 +826,76 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
                 except Exception as e:  # noqa: BLE001
                     log.warning(
                         "[pipeline %s] research failed for lead %s: %s",
+                        run_id, lead["id"], e,
+                    )
+
+                # === Stage 2.6 — INTENT SIGNALS ============================
+                # Detect free "why now" triggers (hiring / tech-stack /
+                # funding-news) so the writer can open on a timing signal,
+                # the single biggest reply-rate lever after deliverability.
+                # Non-fatal: a failure just means a generic (signal-less)
+                # email, exactly as before.
+                signals = {}
+                try:
+                    signals = await _detect_and_save_signals(
+                        lead["id"], lead["business_name"], lead.get("website"),
+                    )
+                    if signals.get("top"):
+                        log.info(
+                            "[pipeline %s] signal for lead %s (%s): %s (score=%s)",
+                            run_id, lead["id"], lead["business_name"],
+                            signals["top"].get("type"), signals.get("score"),
+                        )
+                except Exception as e:  # noqa: BLE001
+                    log.warning(
+                        "[pipeline %s] signal step failed for lead %s: %s",
+                        run_id, lead["id"], e,
+                    )
+
+                # === Stage 2.7 — OUTREACH STRATEGY =========================
+                # Decide WHAT email this lead needs (type/angle/hook/offer)
+                # from everything gathered so far (audit + research + signals),
+                # optionally with live web research. The writer renders this
+                # strategy instead of guessing the angle. Non-fatal: on any
+                # failure the writer falls back to its generic path.
+                strategy = {}
+                try:
+                    # Gate the expensive (~4 min) live web research: run it for the
+                    # global toggle OR the hottest leads only (strong intent signal /
+                    # software lead), capped per run so a 300-lead batch stays bounded.
+                    _is_sw = _is_software_business_type(
+                        lead.get("business_type") or business_type
+                    )
+                    _sig_score = int((signals or {}).get("score") or 0)
+                    _gated_deep = (
+                        deep_used < config.MAX_DEEP_RESEARCH_PER_RUN
+                        and (_sig_score >= config.HOT_LEAD_SIGNAL_THRESHOLD or _is_sw)
+                    )
+                    _use_deep = deep_web or _gated_deep
+                    if _gated_deep and not deep_web:
+                        deep_used += 1
+                        log.info(
+                            "[pipeline %s] deep web research for HOT lead %s (%s, signal=%d) [%d/%d]",
+                            run_id, lead["id"], lead["business_name"], _sig_score,
+                            deep_used, config.MAX_DEEP_RESEARCH_PER_RUN,
+                        )
+                    strategy = await _strategize_and_save(
+                        lead["id"], lead["business_name"],
+                        lead.get("business_type") or business_type,
+                        lead.get("city"), lead.get("website"),
+                        analysis, bundle, signals,
+                        is_software_lead=_is_sw,
+                        deep_web=_use_deep,
+                    )
+                    if strategy.get("email_type"):
+                        log.info(
+                            "[pipeline %s] strategy for lead %s (%s): %s (conf=%s)",
+                            run_id, lead["id"], lead["business_name"],
+                            strategy.get("email_type"), strategy.get("confidence"),
+                        )
+                except Exception as e:  # noqa: BLE001
+                    log.warning(
+                        "[pipeline %s] strategy step failed for lead %s: %s",
                         run_id, lead["id"], e,
                     )
 
@@ -607,6 +938,9 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
                     analysis=analysis,
                     bundle=bundle,
                     industry_brief=industry_brief,
+                    signals=signals,
+                    strategy=strategy,
+                    batch_state=batch_state,
                 )
                 await _insert_draft(
                     lead["id"],
@@ -623,7 +957,7 @@ async def run_pipeline(run_id: int, location: str, business_type: str) -> None:
         # Done — transition to 'completed' unless the status was flipped
         # out from under us (cancel race).
         if not await _should_stop(run_id):
-            await _mark_status(run_id, "completed", finish=True)
+            await _mark_status(run_id, "completed", finish=True, error_message=scrape_note)
         log.info("[pipeline %s] done", run_id)
 
         # === Auto-send (optional) =========================================

@@ -182,9 +182,9 @@ async def _try_browser_layer(
         return EnrichmentResult(
             email=browser_result.email,
             source="website_js_rendered",
-            heading_match=None,
+            matched_location=None,
             confidence="medium",
-            reason=(
+            reasoning=(
                 f"Email recovered via browser render of {base} "
                 f"(rendered {browser_result.rendered_size}B)."
                 + (f" WhatsApp also detected: {browser_result.whatsapp}." if browser_result.whatsapp else "")
@@ -304,9 +304,9 @@ async def _verify_and_downgrade(result: EnrichmentResult) -> EnrichmentResult:
         return EnrichmentResult(
             email=None,
             source="verifier_rejected",
-            heading_match=result.heading_match,
+            matched_location=result.matched_location,
             confidence="low",
-            reason=(
+            reasoning=(
                 f"Found {result.email!r} via {result.source} but verifier "
                 f"flagged it as invalid: {v.reason}"
             ),
@@ -319,9 +319,9 @@ async def _verify_and_downgrade(result: EnrichmentResult) -> EnrichmentResult:
         return EnrichmentResult(
             email=result.email,
             source=result.source,
-            heading_match=result.heading_match,
+            matched_location=result.matched_location,
             confidence=new_conf,
-            reason=(result.reason or "") + f" Verifier flagged risky: {v.reason}",
+            reasoning=(result.reasoning or "") + f" Verifier flagged risky: {v.reason}",
         )
 
     # valid or unknown → keep as-is.

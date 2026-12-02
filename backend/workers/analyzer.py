@@ -108,6 +108,9 @@ class Analysis:
     # to backfill lead records when OSM didn't carry a phone/email tag.
     extracted_emails: list[str] = field(default_factory=list)
     extracted_phones: list[str] = field(default_factory=list)
+    # Social profile URLs found on the site (keys: company_linkedin,
+    # linkedin_url, facebook_url, twitter_url). Used to fill CRM columns.
+    extracted_socials: dict = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -229,15 +232,47 @@ def _extract_contacts_from_html(html: str) -> tuple[list[str], list[str]]:
     return emails[:5], phones[:5]
 
 
-async def crawl_site(url: str) -> tuple[list[str], str, list[str], list[str]]:
+# Social profile links live in nearly every site's header/footer. We grab the
+# first good match per network so leads sync to the CRM's social columns.
+_SOCIAL_PATTERNS: dict[str, re.Pattern[str]] = {
+    "company_linkedin": re.compile(r"https?://([a-z]{2,3}\.)?linkedin\.com/(company|school)/[^\s\"'<>]+", re.I),
+    "linkedin_url":     re.compile(r"https?://([a-z]{2,3}\.)?linkedin\.com/in/[^\s\"'<>]+", re.I),
+    "facebook_url":     re.compile(r"https?://([a-z]{2,3}\.)?facebook\.com/[^\s\"'<>]+", re.I),
+    "twitter_url":      re.compile(r"https?://(twitter\.com|x\.com)/[^\s\"'<>]+", re.I),
+}
+# Generic share/intent/login URLs that aren't the business's own profile.
+_SOCIAL_NOISE = re.compile(
+    r"/(sharer|share|intent|dialog|plugins|login|signup|home|tr\?|help|policies|"
+    r"privacy|hashtag)\b|/(profile\.php\?id=0)\b", re.I,
+)
+
+
+def _extract_socials_from_html(html: str) -> dict[str, str]:
+    """Best-effort: pull the business's social profile URLs from a page."""
+    out: dict[str, str] = {}
+    if not html:
+        return out
+    for key, pat in _SOCIAL_PATTERNS.items():
+        for m in pat.finditer(html):
+            url = m.group(0).rstrip('".,)\'')
+            if _SOCIAL_NOISE.search(url):
+                continue
+            out[key] = url
+            break
+    return out
+
+
+async def crawl_site(
+    url: str,
+) -> tuple[list[str], str, list[str], list[str], dict[str, str]]:
     """Crawl a small handful of pages.
 
-    Returns ``(urls_fetched, combined_text, emails, phones)``. The last two
-    are best-effort extractions used to backfill leads that lacked OSM
-    contact tags.
+    Returns ``(urls_fetched, combined_text, emails, phones, socials)``. The
+    contact + social extractions are best-effort, used to backfill leads that
+    lacked OSM tags and to fill the CRM's social columns.
     """
     if not url:
-        return [], "", [], []
+        return [], "", [], [], {}
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
 
@@ -245,6 +280,7 @@ async def crawl_site(url: str) -> tuple[list[str], str, list[str], list[str]]:
     parts: list[str] = []
     emails: list[str] = []
     phones: list[str] = []
+    socials: dict[str, str] = {}
     seen_emails: set[str] = set()
     seen_phones: set[str] = set()
 
@@ -259,6 +295,10 @@ async def crawl_site(url: str) -> tuple[list[str], str, list[str], list[str]]:
                 seen_phones.add(p)
                 phones.append(p)
 
+    def _merge_socials(found: dict[str, str]) -> None:
+        for k, v in found.items():
+            socials.setdefault(k, v)  # first match per network wins
+
     async with httpx.AsyncClient(
         timeout=FETCH_TIMEOUT,
         follow_redirects=True,
@@ -266,10 +306,11 @@ async def crawl_site(url: str) -> tuple[list[str], str, list[str], list[str]]:
     ) as client:
         homepage_html = await _fetch(client, url)
         if not homepage_html:
-            return [], "", [], []
+            return [], "", [], [], {}
         pages_fetched.append(url)
         parts.append(_extract_text(homepage_html))
         _merge_contacts(*_extract_contacts_from_html(homepage_html))
+        _merge_socials(_extract_socials_from_html(homepage_html))
 
         candidates = _pick_internal_links(homepage_html, url)
         # Contact / pricing / proof pages first (WAF-friendly fetch order).
@@ -283,11 +324,12 @@ async def crawl_site(url: str) -> tuple[list[str], str, list[str], list[str]]:
             pages_fetched.append(candidate)
             parts.append(_extract_text(html))
             _merge_contacts(*_extract_contacts_from_html(html))
+            _merge_socials(_extract_socials_from_html(html))
 
     combined = "\n\n".join(p for p in parts if p).strip()
     if len(combined) > MAX_CONTENT_CHARS:
         combined = combined[:MAX_CONTENT_CHARS]
-    return pages_fetched, combined, emails, phones
+    return pages_fetched, combined, emails, phones, socials
 
 
 # --------------------------------------------------------------------------- #
@@ -625,11 +667,12 @@ async def analyze_lead(
     content = ""
     emails: list[str] = []
     phones: list[str] = []
+    socials: dict[str, str] = {}
     if website:
         try:
-            pages, content, emails, phones = await crawl_site(website)
+            pages, content, emails, phones, socials = await crawl_site(website)
         except Exception:  # noqa: BLE001
-            pages, content, emails, phones = [], "", [], []
+            pages, content, emails, phones, socials = [], "", [], [], {}
 
     via_ollama = await analyze_with_ollama(business_name, business_type, content) if content else None
     brief: Optional[dict] = None
@@ -651,6 +694,7 @@ async def analyze_lead(
         analyst_brief=brief,
         extracted_emails=emails,
         extracted_phones=phones,
+        extracted_socials=socials,
     )
 
 

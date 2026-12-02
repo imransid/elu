@@ -49,6 +49,7 @@ log = logging.getLogger("eluinstnt.claude_client")
 # --------------------------------------------------------------------------- #
 _PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
     # model_id                : (input_per_mtok, output_per_mtok)
+    "claude-opus-4-8":          (5.00, 25.00),
     "claude-opus-4-7":          (5.00, 25.00),
     "claude-opus-4-6":          (5.00, 25.00),
     "claude-sonnet-4-6":        (3.00, 15.00),
@@ -165,24 +166,109 @@ class _SpendTracker:
 _spend = _SpendTracker()
 
 
-def _estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
-    """Return USD cost for one call at the given token usage."""
+def _estimate_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> float:
+    """Return USD cost for one call.
+
+    Prompt-cache economics (per Anthropic): cache *reads* cost ~0.1x the input
+    rate, cache *writes* (5-min TTL) cost ~1.25x. ``input_tokens`` from the API
+    is already the uncached remainder, so the three input buckets are additive.
+    """
     rates = _PRICING_USD_PER_MTOK.get(model) or _PRICING_USD_PER_MTOK["claude-sonnet-4-6"]
     in_rate, out_rate = rates
-    return (input_tokens / 1_000_000) * in_rate + (output_tokens / 1_000_000) * out_rate
+    return (
+        (input_tokens / 1_000_000) * in_rate
+        + (cache_read_tokens / 1_000_000) * in_rate * 0.10
+        + (cache_write_tokens / 1_000_000) * in_rate * 1.25
+        + (output_tokens / 1_000_000) * out_rate
+    )
+
+
+# Models that REMOVED sampling params (temperature/top_p/top_k) — sending any of
+# them returns HTTP 400. Opus 4.7 and 4.8 dropped them in favour of `effort` +
+# adaptive thinking. Keep this in sync as new models land.
+_NO_SAMPLING_MODELS = ("claude-opus-4-7", "claude-opus-4-8")
+
+
+def _rejects_sampling(model: str) -> bool:
+    m = (model or "").strip()
+    return any(m.startswith(p) for p in _NO_SAMPLING_MODELS)
 
 
 # --------------------------------------------------------------------------- #
 # Configuration helpers
 # --------------------------------------------------------------------------- #
-def _api_key() -> Optional[str]:
-    key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not key:
-        return None
-    # Reject obvious placeholder values from a freshly-copied .env.
-    if key in {"sk-your-key-here", "your-key-here", "REPLACE_ME"}:
+_PLACEHOLDER_KEYS = {"sk-your-key-here", "your-key-here", "REPLACE_ME"}
+_API_KEY_SETTING = "anthropic_api_key"
+
+
+def _clean_key(key: Optional[str]) -> Optional[str]:
+    key = (key or "").strip()
+    if not key or key in _PLACEHOLDER_KEYS:
         return None
     return key
+
+
+def _api_key() -> Optional[str]:
+    """Env-only key (sync). Prefer :func:`resolve_api_key` where ``await`` is available."""
+    return _clean_key(os.getenv("ANTHROPIC_API_KEY", ""))
+
+
+async def resolve_api_key() -> Optional[str]:
+    """Effective Claude key: the UI-set ``settings.anthropic_api_key`` wins, then
+    the ``ANTHROPIC_API_KEY`` env var. Lets users set the key from the AutoPP
+    screen and have it survive restarts without editing .env."""
+    try:
+        from db.connection import fetch_one
+        row = await fetch_one(
+            "SELECT value FROM settings WHERE key = $1", _API_KEY_SETTING
+        )
+    except Exception:  # noqa: BLE001 — DB not ready, etc.
+        row = None
+    from security import decrypt_secret
+    db_key = _clean_key(decrypt_secret((row or {}).get("value") if row else None))
+    return db_key or _api_key()
+
+
+async def has_api_key() -> bool:
+    return await resolve_api_key() is not None
+
+
+async def ping(model: str = "claude-haiku-4-5-20251001") -> tuple[bool, str]:
+    """Live connectivity check used by the UI's 'Test connection' button.
+
+    Sends a 1-token message so the round trip is real but costs ~nothing.
+    Returns (connected, human-readable detail).
+    """
+    key = await resolve_api_key()
+    if not key:
+        return False, "No API key set."
+    try:
+        import anthropic
+    except ImportError:
+        return False, "`anthropic` package not installed (pip install anthropic)."
+    try:
+        client = anthropic.AsyncAnthropic(api_key=key, timeout=20)
+        await client.messages.create(
+            model=model,
+            max_tokens=1,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+        return True, f"Connected ({model})."
+    except Exception as e:  # noqa: BLE001
+        status = getattr(e, "status_code", None)
+        if status == 401:
+            return False, "Invalid API key (401)."
+        if status == 402:
+            return False, "Billing issue on this key (402)."
+        if status == 404:
+            return False, f"Model not found: {model} (404)."
+        return False, f"Connection failed: {e}"
 
 
 async def _monthly_cap_usd() -> float:
@@ -229,7 +315,7 @@ async def is_available() -> bool:
     key is good and only flip to "unavailable" if a real call returns
     a 401, which the call site logs and surfaces.
     """
-    if not _api_key():
+    if not await resolve_api_key():
         return False
     spend = await _spend.get()
     cap = await _monthly_cap_usd()
@@ -255,6 +341,43 @@ async def reset_monthly_spend() -> None:
 # --------------------------------------------------------------------------- #
 # Generate
 # --------------------------------------------------------------------------- #
+_IMG_MEDIA_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _image_content_blocks(image_paths: list[str]) -> list[dict]:
+    """Build Anthropic image content blocks (base64) from local file paths.
+
+    Unreadable / unsupported files are skipped (logged) rather than failing the
+    whole call — a missing screenshot shouldn't block advice on the text.
+    """
+    import base64
+
+    blocks: list[dict] = []
+    for p in image_paths or []:
+        ext = os.path.splitext(p)[1].lower()
+        media = _IMG_MEDIA_BY_EXT.get(ext)
+        if not media:
+            log.debug("[claude] skipping unsupported image type: %s", p)
+            continue
+        try:
+            with open(p, "rb") as f:
+                data = base64.standard_b64encode(f.read()).decode("ascii")
+        except OSError as e:  # noqa: BLE001
+            log.debug("[claude] skipping unreadable image %s: %s", p, e)
+            continue
+        blocks.append({
+            "type": "image",
+            "source": {"type": "base64", "media_type": media, "data": data},
+        })
+    return blocks
+
+
 async def generate(
     prompt: str,
     *,
@@ -264,6 +387,8 @@ async def generate(
     max_tokens: int = 2000,
     timeout: float = 120.0,
     format_json: bool = False,
+    schema: Optional[dict] = None,
+    image_paths: Optional[list[str]] = None,
 ) -> Optional[str]:
     """Send one prompt to Claude and return the text, or None on failure.
 
@@ -280,9 +405,9 @@ async def generate(
       * 4xx errors (logged once)
       * Budget cap exceeded
     """
-    key = _api_key()
+    key = await resolve_api_key()
     if not key:
-        log.warning("[claude] ANTHROPIC_API_KEY not set — cannot call Claude")
+        log.warning("[claude] No API key (settings or ANTHROPIC_API_KEY) — cannot call Claude")
         return None
 
     # Lazy import — keeps the SDK out of the critical path for users who
@@ -302,10 +427,10 @@ async def generate(
         return None
 
     sys_prompt = system or ""
-    if format_json:
-        # Soft hint — Sonnet/Haiku obey this reliably in our prompts.
-        # We still defensively extract JSON in generate_json() in case
-        # the model wraps the object in prose.
+    if format_json and not schema:
+        # Soft hint — only when we DON'T have a schema. With a schema we use
+        # native structured outputs below (constrained decoding), which
+        # guarantees schema-valid JSON, so the prose hint is unnecessary.
         sys_prompt = (
             (sys_prompt + "\n\n" if sys_prompt else "")
             + "Respond with ONLY a single valid JSON object, no prose, "
@@ -314,17 +439,44 @@ async def generate(
 
     client = anthropic.AsyncAnthropic(api_key=key, timeout=timeout)
 
+    # Build request kwargs so we can adapt to per-model rules.
+    # When images are supplied, the user turn becomes a multimodal content
+    # list (images first, then the text) instead of a bare string.
+    img_blocks = _image_content_blocks(image_paths) if image_paths else []
+    user_content: Any = prompt
+    if img_blocks:
+        user_content = img_blocks + [{"type": "text", "text": prompt}]
+
+    create_kwargs: dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": user_content}],
+    }
+    # System prompt with prompt caching. Wrapping it as a cache_control block
+    # lets the API reuse the prefix across calls that share the same system
+    # text (e.g. every lead in a pipeline run, or every post in an AutoPP
+    # batch) at ~0.1x input cost. Short prefixes simply don't cache (no error).
+    if sys_prompt:
+        create_kwargs["system"] = [{
+            "type": "text",
+            "text": sys_prompt,
+            "cache_control": {"type": "ephemeral"},
+        }]
+    # Opus 4.7 / 4.8 removed temperature/top_p/top_k — sending them 400s.
+    if not _rejects_sampling(model):
+        create_kwargs["temperature"] = temperature
+    # Structured outputs (GA): constrain the response to a JSON schema so the
+    # result is guaranteed parseable — no regex extraction, no silent fallback.
+    if schema:
+        create_kwargs["output_config"] = {
+            "format": {"type": "json_schema", "schema": schema}
+        }
+
     # One automatic retry on transient errors (429, 5xx, network blips).
     last_error: Optional[Exception] = None
     for attempt in (1, 2):
         try:
-            msg = await client.messages.create(
-                model=model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                system=sys_prompt or anthropic.NOT_GIVEN,
-                messages=[{"role": "user", "content": prompt}],
-            )
+            msg = await client.messages.create(**create_kwargs)
         except anthropic.RateLimitError as e:
             last_error = e
             if attempt == 1:
@@ -379,11 +531,13 @@ async def generate(
     try:
         in_tok = int(getattr(msg.usage, "input_tokens", 0) or 0)
         out_tok = int(getattr(msg.usage, "output_tokens", 0) or 0)
-        cost = _estimate_cost_usd(model, in_tok, out_tok)
+        cache_read = int(getattr(msg.usage, "cache_read_input_tokens", 0) or 0)
+        cache_write = int(getattr(msg.usage, "cache_creation_input_tokens", 0) or 0)
+        cost = _estimate_cost_usd(model, in_tok, out_tok, cache_read, cache_write)
         await _spend.add(cost)
         log.info(
-            "[claude] %s — in=%d out=%d cost=$%.4f total=$%.4f",
-            model, in_tok, out_tok, cost, await _spend.get(),
+            "[claude] %s — in=%d out=%d cache(r=%d,w=%d) cost=$%.4f total=$%.4f",
+            model, in_tok, out_tok, cache_read, cache_write, cost, await _spend.get(),
         )
     except Exception as e:  # noqa: BLE001
         log.debug("[claude] spend tracking failed: %s", e)
@@ -399,12 +553,14 @@ async def generate_json(
     temperature: float = 0.7,
     max_tokens: int = 2000,
     timeout: float = 120.0,
+    schema: Optional[dict] = None,
+    image_paths: Optional[list[str]] = None,
 ) -> Optional[dict]:
     """Generate and parse as JSON. Returns None on any failure.
 
-    Same forgiving-parse strategy as ollama_client.generate_json — if
-    the model wraps the JSON in prose or markdown fences, we extract
-    the first balanced JSON object from the response.
+    When ``schema`` is provided, native structured outputs guarantee the
+    response matches it. Without one, we fall back to the forgiving-parse
+    strategy (extract the first balanced JSON object from the response).
     """
     raw = await generate(
         prompt,
@@ -414,6 +570,8 @@ async def generate_json(
         max_tokens=max_tokens,
         timeout=timeout,
         format_json=True,
+        schema=schema,
+        image_paths=image_paths,
     )
     if not raw:
         return None

@@ -20,6 +20,7 @@ import {
   ChevronRight,
   Columns3,
   Download,
+  FileText,
   Filter,
   Mail,
   RefreshCw,
@@ -37,6 +38,8 @@ import {
   getStats,
   importLeadsFile,
 } from "../api/client.js";
+import BulkSendModal from "../components/BulkSendModal.jsx";
+import BulkApplyModal from "../components/BulkApplyModal.jsx";
 
 const PER_PAGE = 25;
 const SEARCH_DEBOUNCE_MS = 300;
@@ -64,14 +67,82 @@ function getWebsiteLabel(rawWebsite) {
   return rawWebsite.replace(/^https?:\/\//i, "").replace(/\/$/, "");
 }
 
+// Intent-signal pill: shows the strongest "why now" trigger on a lead
+// (hiring / funding-news / tech) with the score in the tooltip. The email
+// writer opens on this same signal, so a green "Hiring" pill means the
+// outreach for that lead already references their open roles.
+const SIGNAL_PALETTE = {
+  hiring: { bg: "#ecfdf5", fg: "#047857", label: "Hiring" },
+  funding: { bg: "#eff6ff", fg: "#1d4ed8", label: "News" },
+  tech: { bg: "#f5f3ff", fg: "#6d28d9", label: "Tech" },
+};
+
+function SignalBadge({ lead }) {
+  const score = lead?.signal_score || 0;
+  const top = lead?.signals?.top;
+  if (!score || !top) {
+    return <span style={{ color: "var(--color-text-tertiary, #9ca3af)" }}>—</span>;
+  }
+  const p = SIGNAL_PALETTE[top.type] || SIGNAL_PALETTE.tech;
+  return (
+    <span
+      title={`${top.text} (signal score ${score}/100)`}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        padding: "2px 8px",
+        borderRadius: 999,
+        fontSize: 11,
+        fontWeight: 700,
+        background: p.bg,
+        color: p.fg,
+        whiteSpace: "nowrap",
+      }}
+    >
+      {p.label}
+    </span>
+  );
+}
+
+// Realness score badge — is this a REAL business, not fake/parked? 0-100 with the
+// factor breakdown in the tooltip so the user can trust + filter the list.
+function RealnessBadge({ lead }) {
+  const score = lead?.realness_score;
+  if (score == null) {
+    return <span style={{ color: "var(--color-text-tertiary, #9ca3af)" }}>—</span>;
+  }
+  const band = lead?.realness_factors?.band
+    || (score >= 70 ? "strong" : score >= 45 ? "likely" : score >= 25 ? "weak" : "suspect");
+  const c = score >= 70 ? { bg: "#dcfce7", fg: "#166534" }
+    : score >= 45 ? { bg: "#fef9c3", fg: "#854d0e" }
+      : score >= 25 ? { bg: "#ffedd5", fg: "#9a3412" }
+        : { bg: "#fee2e2", fg: "#991b1b" };
+  const factors = lead?.realness_factors?.factors || [];
+  const hit = factors.filter((f) => f.points > 0).map((f) => `${f.name} +${f.points}`).join(", ");
+  return (
+    <span
+      title={`Realness ${score}/100 (${band})${hit ? " — " + hit : ""}. Higher = more likely a real, active business.`}
+      style={{
+        display: "inline-flex", alignItems: "center", padding: "2px 8px", borderRadius: 999,
+        fontSize: 11, fontWeight: 700, background: c.bg, color: c.fg, whiteSpace: "nowrap",
+      }}
+    >
+      {score} · {band}
+    </span>
+  );
+}
+
 export default function LeadsDashboard() {
   const navigate = useNavigate();
   const columnConfig = useMemo(
     () => [
       { id: "business", label: "Business" },
+      { id: "realness", label: "Realness" },
+      { id: "signal", label: "Signal" },
       { id: "website", label: "Website" },
       { id: "contact", label: "Contact" },
       { id: "email", label: "Email" },
+      { id: "whatsapp", label: "WhatsApp" },
       { id: "compliment", label: "Compliment" },
       { id: "location", label: "Location" },
       { id: "type", label: "Type" },
@@ -85,7 +156,7 @@ export default function LeadsDashboard() {
     [columnConfig],
   );
   const defaultVisibleColumnIds = useMemo(
-    () => new Set(["business", "website", "email"]),
+    () => new Set(["business", "signal", "website", "email"]),
     [],
   );
   const [visibleColumns, setVisibleColumns] = useState(() =>
@@ -108,11 +179,16 @@ export default function LeadsDashboard() {
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [softwareFilter, setSoftwareFilter] = useState(""); // "" | "software"
+  const [signalFilter, setSignalFilter] = useState(""); // "" | "hot"
+  const [qualityFilter, setQualityFilter] = useState(""); // "" | "hide-suspect" | "strong"
   const [clearing, setClearing] = useState(false);
   const [pruning, setPruning] = useState(false);
 
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkApplyOpen, setBulkApplyOpen] = useState(false);
   const fileInputRef = useRef(null);
 
   // --- Debounce the search input (no more double-fetch on mount) ---
@@ -127,14 +203,24 @@ export default function LeadsDashboard() {
   // --- Reset to page 1 whenever the effective filters change ---
   useEffect(() => {
     setPage(1);
-  }, [debouncedSearch, statusFilter]);
+  }, [debouncedSearch, statusFilter, softwareFilter, signalFilter, qualityFilter]);
 
   const params = useMemo(() => {
     const p = { page, per_page: PER_PAGE };
     if (debouncedSearch) p.search = debouncedSearch;
     if (statusFilter) p.status = statusFilter;
+    if (softwareFilter === "software") p.is_software = true;
+    // "Hot signals" filter: only leads with a fresh intent trigger, hottest
+    // first (so the user works timing-triggered leads before they go stale).
+    if (signalFilter === "hot") {
+      p.has_signal = true;
+      p.sort = "signal";
+    }
+    // Realness quality filter: hide likely-fake/parked leads, or show only strong ones.
+    if (qualityFilter === "hide-suspect") p.min_realness = 25;
+    else if (qualityFilter === "strong") { p.min_realness = 70; p.sort = "realness"; }
     return p;
-  }, [page, debouncedSearch, statusFilter]);
+  }, [page, debouncedSearch, statusFilter, softwareFilter, signalFilter, qualityFilter]);
 
   // --- Keep the latest fetch in-flight only (stale responses ignored) ---
   const fetchIdRef = useRef(0);
@@ -452,6 +538,81 @@ export default function LeadsDashboard() {
           <option value="replied">Replied</option>
           <option value="bounced">Bounced</option>
         </select>
+        <select
+          className="select"
+          style={{ width: "170px" }}
+          value={softwareFilter}
+          onChange={(e) => setSoftwareFilter(e.target.value)}
+          title="Separate software / app-dev leads"
+        >
+          <option value="">All Types</option>
+          <option value="software">Software / App-Dev</option>
+        </select>
+        <select
+          className="select"
+          style={{ width: "150px" }}
+          value={signalFilter}
+          onChange={(e) => setSignalFilter(e.target.value)}
+          title="Intent signals: leads that are hiring, recently funded, or otherwise worth reaching out to NOW"
+        >
+          <option value="">All signals</option>
+          <option value="hot">🔥 Hot signals</option>
+        </select>
+        <select
+          className="select"
+          style={{ width: "150px" }}
+          value={qualityFilter}
+          onChange={(e) => setQualityFilter(e.target.value)}
+          title="Realness: filter out likely-fake/parked/placeholder leads by their 0-100 realness score"
+        >
+          <option value="">All quality</option>
+          <option value="hide-suspect">Hide suspect</option>
+          <option value="strong">✅ Strong only</option>
+        </select>
+        {/* SEND MAIL — fires the bulk-send modal scoped to whatever
+            filter the user has currently set (status / search / etc).
+            The modal does its own preflight (audience breakdown +
+            tracking diagnostic) before any SMTP traffic. */}
+        <button
+          type="button"
+          className="btn"
+          disabled={anyActionBusy || total === 0}
+          onClick={() => setBulkOpen(true)}
+          title={
+            total === 0
+              ? "No leads in scope"
+              : "Send mail to every lead matching the current filter"
+          }
+          style={{
+            background:
+              "linear-gradient(135deg, var(--color-brand-500), var(--color-brand-400))",
+            color: "#fff",
+            fontWeight: 700,
+            boxShadow:
+              "0 4px 14px rgba(109, 40, 217, .35), inset 0 1px 0 rgba(255,255,255,.18)",
+          }}
+        >
+          <Mail size={14} />
+          Send Mail
+        </button>
+        {softwareFilter === "software" && (
+          <button
+            type="button"
+            className="btn"
+            disabled={anyActionBusy}
+            onClick={() => setBulkApplyOpen(true)}
+            title="Send a tailored cover letter + your CV to every software/app-dev lead"
+            style={{
+              background:
+                "linear-gradient(135deg, #0ea5e9, #6366f1)",
+              color: "#fff",
+              fontWeight: 700,
+            }}
+          >
+            <FileText size={14} />
+            Apply to all (CV + cover letter)
+          </button>
+        )}
         <button
           className="btn btn-ghost"
           onClick={() => {
@@ -606,9 +767,12 @@ export default function LeadsDashboard() {
           <thead>
             <tr>
               {visibleColumns.business && <th>Business</th>}
+              {visibleColumns.realness && <th>Realness</th>}
+              {visibleColumns.signal && <th>Signal</th>}
               {visibleColumns.website && <th>Website</th>}
               {visibleColumns.contact && <th>Contact</th>}
               {visibleColumns.email && <th>Email</th>}
+              {visibleColumns.whatsapp && <th>WhatsApp</th>}
               {visibleColumns.compliment && <th>Compliment</th>}
               {visibleColumns.location && <th>Location</th>}
               {visibleColumns.type && <th>Type</th>}
@@ -660,6 +824,16 @@ export default function LeadsDashboard() {
                       {lead.business_name}
                     </td>
                   )}
+                  {visibleColumns.realness && (
+                    <td>
+                      <RealnessBadge lead={lead} />
+                    </td>
+                  )}
+                  {visibleColumns.signal && (
+                    <td>
+                      <SignalBadge lead={lead} />
+                    </td>
+                  )}
                   {visibleColumns.website && (
                     <td
                       style={{
@@ -690,6 +864,15 @@ export default function LeadsDashboard() {
                   {visibleColumns.contact && <td>{lead.name || "—"}</td>}
                   {visibleColumns.email && (
                     <td style={{ fontSize: "12px" }}>{lead.email || "—"}</td>
+                  )}
+                  {visibleColumns.whatsapp && (
+                    <td style={{ fontSize: "12px" }}>
+                      {lead.whatsapp ? (
+                        <span style={{ color: "#25D366" }}>{lead.whatsapp}</span>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
                   )}
                   {visibleColumns.compliment && (
                     <td
@@ -787,6 +970,28 @@ export default function LeadsDashboard() {
           </button>
         </div>
       </div>
+
+      {/* BULK SEND MODAL — receives the dashboard's current filter so
+          the audience preview matches what the user can see on screen. */}
+      <BulkSendModal
+        open={bulkOpen}
+        onClose={() => setBulkOpen(false)}
+        filter={params}
+        onJobComplete={() => {
+          fetchLeads();
+          fetchStats();
+        }}
+      />
+
+      {/* BULK APPLY — cover letter + CV to all eligible software leads. */}
+      <BulkApplyModal
+        open={bulkApplyOpen}
+        onClose={() => setBulkApplyOpen(false)}
+        onComplete={() => {
+          fetchLeads();
+          fetchStats();
+        }}
+      />
     </motion.div>
   );
 }

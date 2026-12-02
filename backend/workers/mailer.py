@@ -56,6 +56,7 @@ import aiosmtplib
 
 import config
 from db.connection import execute, fetch_one
+from workers import email_accounts
 from workers.sender import (
     SenderNotConfigured,
     _cfg as _smtp_cfg,
@@ -190,11 +191,12 @@ class Attachment:
 # --------------------------------------------------------------------------- #
 # Connection check
 # --------------------------------------------------------------------------- #
-async def _check_smtp() -> tuple[bool, Optional[str], Optional[str], Optional[str]]:
-    try:
-        cfg = _smtp_cfg()
-    except SenderNotConfigured as e:
-        return False, str(e), None, None
+async def _check_smtp(cfg: Optional[dict] = None) -> tuple[bool, Optional[str], Optional[str], Optional[str]]:
+    if cfg is None:
+        try:
+            cfg = _smtp_cfg()
+        except SenderNotConfigured as e:
+            return False, str(e), None, None
 
     use_ssl = _resolve_use_ssl(cfg)
     client = aiosmtplib.SMTP(
@@ -226,8 +228,9 @@ def _short_err(e: Exception) -> str:
     return msg[:200]
 
 
-def _check_imap_sync() -> tuple[bool, Optional[str], Optional[str]]:
-    cfg = _imap_config()
+def _check_imap_sync(cfg: Optional[dict] = None) -> tuple[bool, Optional[str], Optional[str]]:
+    if cfg is None:
+        cfg = _imap_config()
     if not cfg:
         return False, "IMAP credentials not configured", None
     try:
@@ -241,9 +244,17 @@ def _check_imap_sync() -> tuple[bool, Optional[str], Optional[str]]:
         return False, _short_err(e), cfg["host"]
 
 
-async def check_connection() -> ConnectionStatus:
-    smtp_task = asyncio.create_task(_check_smtp())
-    imap_task = asyncio.to_thread(_check_imap_sync)
+async def check_connection_cfg(
+    smtp_cfg: Optional[dict], imap_cfg: Optional[dict]
+) -> ConnectionStatus:
+    """Run SMTP + IMAP login checks against already-resolved config dicts.
+
+    Shared by ``check_connection`` (resolves cfgs from an account id) and the
+    "test before saving" flow (builds cfgs straight from the add-account form),
+    so a brand-new account is verified the exact same way a saved one is.
+    """
+    smtp_task = asyncio.create_task(_check_smtp(smtp_cfg))
+    imap_task = asyncio.to_thread(_check_imap_sync, imap_cfg)
     smtp_ok, smtp_err, smtp_email, smtp_host = await smtp_task
     imap_ok, imap_err, imap_host = await imap_task
     return ConnectionStatus(
@@ -251,6 +262,25 @@ async def check_connection() -> ConnectionStatus:
         imap_ok=imap_ok, imap_error=imap_err,
         smtp_email=smtp_email, smtp_host=smtp_host, imap_host=imap_host,
     )
+
+
+async def check_connection(account_id: Optional[int] = None) -> ConnectionStatus:
+    """Check SMTP+IMAP health for one account. ``account_id`` 0/None = .env Default."""
+    try:
+        smtp_cfg = await email_accounts.resolve_smtp_cfg(account_id)
+    except SenderNotConfigured:
+        smtp_cfg = None       # _check_smtp re-reports the "not configured" error
+    except ValueError as e:   # unknown DB account id
+        return ConnectionStatus(
+            smtp_ok=False, smtp_error=str(e),
+            imap_ok=False, imap_error=str(e),
+        )
+    try:
+        imap_cfg = await email_accounts.resolve_imap_cfg(account_id)
+    except ValueError:
+        imap_cfg = None
+
+    return await check_connection_cfg(smtp_cfg, imap_cfg)
 
 
 # --------------------------------------------------------------------------- #
@@ -306,18 +336,126 @@ def _full_text_body(msg: EmailMessage) -> str:
     return _extract_text_body(msg, max_len=0)
 
 
-def _list_unread_sync(limit: int) -> list[InboxMessage]:
-    cfg = _imap_config()
+# Common Sent-folder names, tried in order when the server doesn't advertise
+# the RFC 6154 ``\Sent`` special-use flag via LIST.
+_SENT_FALLBACKS = (
+    "[Gmail]/Sent Mail", "[Google Mail]/Sent Mail",
+    "Sent", "Sent Items", "Sent Messages", "INBOX.Sent",
+)
+
+
+def _quote_mailbox(name: str) -> str:
+    """Quote a mailbox name for SELECT — Gmail folders contain spaces."""
+    return '"' + name.replace('"', '\\"') + '"'
+
+
+def _parse_date(parsed) -> Optional[datetime]:
+    if not parsed.get("Date"):
+        return None
+    try:
+        d = parsedate_to_datetime(parsed["Date"])
+        if d and d.tzinfo is not None:
+            d = d.astimezone(timezone.utc)
+        return d
+    except (TypeError, ValueError):
+        return None
+
+
+def _summary_from_item(item, address_header: str, *, unread: bool) -> Optional[InboxMessage]:
+    """Build a message preview from one FETCH item.
+
+    ``address_header`` is the header whose address becomes the row's person:
+    "From" for the inbox, "To" for Sent (Gmail shows the recipient on sent
+    mail). Returns None for malformed items.
+    """
+    if not isinstance(item, tuple) or len(item) < 2:
+        return None
+    response, body_bytes = item[0], item[1]
+    if not isinstance(body_bytes, (bytes, bytearray)):
+        return None
+    m = re.search(rb"UID (\d+)", response or b"")
+    uid_str = m.group(1).decode() if m else ""
+    try:
+        parsed = stdlib_email.message_from_bytes(body_bytes, policy=policy.default)
+    except Exception:  # noqa: BLE001
+        return None
+    addr_name, addr_email = parseaddr(parsed.get(address_header, ""))
+    return InboxMessage(
+        uid=uid_str,
+        from_name=_decode_header_value(addr_name) or addr_email,
+        from_email=addr_email,
+        subject=_decode_header_value(parsed.get("Subject", "")) or "(no subject)",
+        date=_parse_date(parsed),
+        preview=_extract_text_body(parsed, max_len=200),
+        unread=unread,
+    )
+
+
+def _find_sent_mailbox(client) -> Optional[str]:
+    """Locate the account's Sent folder, provider-agnostically.
+
+    Prefers the RFC 6154 ``\\Sent`` special-use flag advertised in LIST,
+    then falls back to common folder names (verified by selecting each).
+    """
+    try:
+        typ, data = client.list()
+        if typ == "OK":
+            for raw in data or []:
+                line = (
+                    raw.decode(errors="replace")
+                    if isinstance(raw, (bytes, bytearray))
+                    else str(raw)
+                )
+                if "\\Sent" in line:
+                    mm = re.search(r'\([^)]*\)\s+(?:"[^"]*"|NIL)\s+(.+)$', line.strip())
+                    if mm:
+                        name = mm.group(1).strip()
+                        if name.startswith('"') and name.endswith('"'):
+                            name = name[1:-1]
+                        if name:
+                            return name
+    except Exception:  # noqa: BLE001
+        pass
+    for cand in _SENT_FALLBACKS:
+        try:
+            typ, _ = client.select(_quote_mailbox(cand), readonly=True)
+            if typ == "OK":
+                return cand
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _list_messages_sync(limit: int, cfg: Optional[dict], *, folder: str) -> list[InboxMessage]:
+    """List previews from INBOX (unread) or the Sent folder (all).
+
+    ``folder`` is "inbox" or "sent". One code path for both so the
+    fetch/parse stays identical — only the mailbox, search criteria, and
+    which address we surface differ.
+    """
+    if cfg is None:
+        cfg = _imap_config()
     if not cfg:
         return []
+    is_sent = folder == "sent"
+    address_header = "To" if is_sent else "From"
     msgs: list[InboxMessage] = []
     try:
         ctx = ssl.create_default_context()
         client = imaplib.IMAP4_SSL(cfg["host"], cfg["port"], ssl_context=ctx, timeout=15)
         client.login(cfg["email"], cfg["password"])
         try:
-            client.select("INBOX", readonly=True)
-            status, data = client.uid("SEARCH", None, "UNSEEN")
+            if is_sent:
+                mailbox = _find_sent_mailbox(client)
+                if not mailbox:
+                    log.warning("[mailer] no Sent folder found for %s", cfg["email"])
+                    return []
+                client.select(_quote_mailbox(mailbox), readonly=True)
+                criteria = "ALL"
+            else:
+                client.select("INBOX", readonly=True)
+                criteria = "UNSEEN"
+            status, data = client.uid("SEARCH", None, criteria)
             if status != "OK":
                 return []
             uids = (data[0] or b"").split()
@@ -326,53 +464,21 @@ def _list_unread_sync(limit: int) -> list[InboxMessage]:
                 return []
             uid_set = b",".join(uids)
             status, data = client.uid(
-                "FETCH", uid_set,
-                "(BODY.PEEK[HEADER] BODY.PEEK[TEXT])",
+                "FETCH", uid_set, "(BODY.PEEK[HEADER] BODY.PEEK[TEXT])",
             )
             if status != "OK":
                 return []
             for item in data:
-                if not isinstance(item, tuple) or len(item) < 2:
-                    continue
-                response, body_bytes = item[0], item[1]
-                if not isinstance(body_bytes, (bytes, bytearray)):
-                    continue
-                m = re.search(rb"UID (\d+)", response or b"")
-                uid_str = m.group(1).decode() if m else ""
-                try:
-                    parsed = stdlib_email.message_from_bytes(
-                        body_bytes, policy=policy.default
-                    )
-                except Exception:  # noqa: BLE001
-                    continue
-                from_raw = parsed.get("From", "")
-                from_name, from_email = parseaddr(from_raw)
-                subject = _decode_header_value(parsed.get("Subject", ""))
-                date_obj: Optional[datetime] = None
-                if parsed.get("Date"):
-                    try:
-                        date_obj = parsedate_to_datetime(parsed["Date"])
-                        if date_obj and date_obj.tzinfo is not None:
-                            date_obj = date_obj.astimezone(timezone.utc)
-                    except (TypeError, ValueError):
-                        date_obj = None
-                preview = _extract_text_body(parsed, max_len=200)
-                msgs.append(InboxMessage(
-                    uid=uid_str,
-                    from_name=_decode_header_value(from_name) or from_email,
-                    from_email=from_email,
-                    subject=subject or "(no subject)",
-                    date=date_obj,
-                    preview=preview,
-                    unread=True,
-                ))
+                summary = _summary_from_item(item, address_header, unread=not is_sent)
+                if summary:
+                    msgs.append(summary)
         finally:
             try:
                 client.logout()
             except Exception:  # noqa: BLE001
                 pass
     except Exception as e:  # noqa: BLE001
-        log.warning("[mailer] list_unread failed: %s", e)
+        log.warning("[mailer] list_messages(%s) failed: %s", folder, e)
         return []
     msgs.sort(
         key=lambda m: m.date or datetime.min.replace(tzinfo=timezone.utc),
@@ -381,20 +487,48 @@ def _list_unread_sync(limit: int) -> list[InboxMessage]:
     return msgs
 
 
-async def list_unread(limit: int = 50) -> list[InboxMessage]:
-    return await asyncio.to_thread(_list_unread_sync, max(1, min(limit, 200)))
+async def list_unread(limit: int = 50, account_id: Optional[int] = None) -> list[InboxMessage]:
+    try:
+        cfg = await email_accounts.resolve_imap_cfg(account_id)
+    except ValueError:
+        cfg = None
+    return await asyncio.to_thread(
+        _list_messages_sync, max(1, min(limit, 200)), cfg, folder="inbox"
+    )
 
 
-def _get_message_sync(uid: str) -> Optional[InboxMessage]:
-    cfg = _imap_config()
+async def list_sent(limit: int = 50, account_id: Optional[int] = None) -> list[InboxMessage]:
+    """List recently sent messages from the account's Sent folder (Gmail-style)."""
+    try:
+        cfg = await email_accounts.resolve_imap_cfg(account_id)
+    except ValueError:
+        cfg = None
+    return await asyncio.to_thread(
+        _list_messages_sync, max(1, min(limit, 200)), cfg, folder="sent"
+    )
+
+
+def _get_message_sync(
+    uid: str, cfg: Optional[dict] = None, *, folder: str = "inbox"
+) -> Optional[InboxMessage]:
+    if cfg is None:
+        cfg = _imap_config()
     if not cfg:
         return None
+    is_sent = folder == "sent"
+    address_header = "To" if is_sent else "From"
     try:
         ctx = ssl.create_default_context()
         client = imaplib.IMAP4_SSL(cfg["host"], cfg["port"], ssl_context=ctx, timeout=15)
         client.login(cfg["email"], cfg["password"])
         try:
-            client.select("INBOX", readonly=True)
+            if is_sent:
+                mailbox = _find_sent_mailbox(client)
+                if not mailbox:
+                    return None
+                client.select(_quote_mailbox(mailbox), readonly=True)
+            else:
+                client.select("INBOX", readonly=True)
             status, data = client.uid("FETCH", uid.encode(), "(BODY.PEEK[])")
             if status != "OK" or not data or not data[0]:
                 return None
@@ -402,26 +536,16 @@ def _get_message_sync(uid: str) -> Optional[InboxMessage]:
             if not isinstance(body_bytes, (bytes, bytearray)):
                 return None
             parsed = stdlib_email.message_from_bytes(body_bytes, policy=policy.default)
-            from_raw = parsed.get("From", "")
-            from_name, from_email = parseaddr(from_raw)
-            subject = _decode_header_value(parsed.get("Subject", ""))
-            date_obj: Optional[datetime] = None
-            if parsed.get("Date"):
-                try:
-                    date_obj = parsedate_to_datetime(parsed["Date"])
-                    if date_obj and date_obj.tzinfo is not None:
-                        date_obj = date_obj.astimezone(timezone.utc)
-                except (TypeError, ValueError):
-                    date_obj = None
+            addr_name, addr_email = parseaddr(parsed.get(address_header, ""))
             full_body = _full_text_body(parsed)
             return InboxMessage(
                 uid=uid,
-                from_name=_decode_header_value(from_name) or from_email,
-                from_email=from_email,
-                subject=subject or "(no subject)",
-                date=date_obj,
+                from_name=_decode_header_value(addr_name) or addr_email,
+                from_email=addr_email,
+                subject=_decode_header_value(parsed.get("Subject", "")) or "(no subject)",
+                date=_parse_date(parsed),
                 preview=(full_body[:200] + "…") if len(full_body) > 200 else full_body,
-                unread=True,
+                unread=not is_sent,
                 body=full_body,
             )
         finally:
@@ -434,8 +558,14 @@ def _get_message_sync(uid: str) -> Optional[InboxMessage]:
         return None
 
 
-async def get_message(uid: str) -> Optional[InboxMessage]:
-    return await asyncio.to_thread(_get_message_sync, uid)
+async def get_message(
+    uid: str, account_id: Optional[int] = None, folder: str = "inbox"
+) -> Optional[InboxMessage]:
+    try:
+        cfg = await email_accounts.resolve_imap_cfg(account_id)
+    except ValueError:
+        cfg = None
+    return await asyncio.to_thread(_get_message_sync, uid, cfg, folder=folder)
 
 
 # --------------------------------------------------------------------------- #
@@ -599,6 +729,7 @@ async def send_manual_email(
     attachments: Optional[list[Attachment]] = None,
     signature: Optional[str] = None,
     use_signature: bool = True,
+    account_id: Optional[int] = None,
 ) -> ManualSendResult:
     """Send a one-off email through the configured SMTP server.
 
@@ -638,8 +769,10 @@ async def send_manual_email(
         return ManualSendResult(ok=False, error=err)
 
     try:
-        cfg = _smtp_cfg()
+        cfg = await email_accounts.resolve_smtp_cfg(account_id)
     except SenderNotConfigured as e:
+        return ManualSendResult(ok=False, error=str(e))
+    except ValueError as e:   # unknown DB account id
         return ManualSendResult(ok=False, error=str(e))
 
     use_ssl = _resolve_use_ssl(cfg)

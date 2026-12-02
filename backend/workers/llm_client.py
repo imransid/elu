@@ -29,7 +29,7 @@ import logging
 import time
 from typing import Any, Optional
 
-from workers import claude_client, ollama_client
+from workers import claude_client, claude_code_client, gemini_client, ollama_client
 
 log = logging.getLogger("eluinstnt.llm_client")
 
@@ -40,6 +40,7 @@ log = logging.getLogger("eluinstnt.llm_client")
 # Kept in sync manually; both tables are short.
 # --------------------------------------------------------------------------- #
 _CLAUDE_PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
+    "claude-opus-4-8":            (5.00, 25.00),
     "claude-opus-4-7":            (5.00, 25.00),
     "claude-opus-4-6":            (5.00, 25.00),
     "claude-sonnet-4-6":          (3.00, 15.00),
@@ -52,6 +53,30 @@ def _estimate_claude_cost_usd(model: str, in_tok: int, out_tok: int) -> float:
     rates = _CLAUDE_PRICING_USD_PER_MTOK.get(model) or (3.00, 15.00)
     in_rate, out_rate = rates
     return (in_tok / 1_000_000) * in_rate + (out_tok / 1_000_000) * out_rate
+
+
+_GEMINI_PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
+    "gemini-2.5-pro":   (1.25, 10.00),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-1.5-pro":   (1.25, 5.00),
+    "gemini-1.5-flash": (0.075, 0.30),
+}
+
+
+def _estimate_gemini_cost_usd(model: str, in_tok: int, out_tok: int) -> float:
+    rates = _GEMINI_PRICING_USD_PER_MTOK.get(model) or (0.30, 2.50)
+    in_rate, out_rate = rates
+    return (in_tok / 1_000_000) * in_rate + (out_tok / 1_000_000) * out_rate
+
+
+def _estimate_cost_usd(provider: str, model: str, in_tok: int, out_tok: int) -> float:
+    """Per-provider cost for the usage log (Ollama is always $0)."""
+    if provider == "claude":
+        return _estimate_claude_cost_usd(model, in_tok, out_tok)
+    if provider == "gemini":
+        return _estimate_gemini_cost_usd(model, in_tok, out_tok)
+    return 0.0
 
 
 # --------------------------------------------------------------------------- #
@@ -72,14 +97,19 @@ def invalidate_config_cache(task_name: Optional[str] = None) -> None:
 # --------------------------------------------------------------------------- #
 # Defaults per task
 # --------------------------------------------------------------------------- #
+_DEF_GEMINI = "gemini-2.5-flash"
 _TASK_DEFAULTS: dict[str, dict] = {
-    "email_writer":       {"provider": "ollama", "claude_model": "claude-sonnet-4-6", "ollama_model": "qwen2.5:7b"},
-    "analyzer":           {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "ollama_model": "qwen2.5:7b"},
-    "researcher":         {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "ollama_model": "qwen2.5:7b"},
-    "quirlbot_humanizer": {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "ollama_model": "qwen2.5:7b"},
-    "quirlbot_research":  {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "ollama_model": "qwen2.5:7b"},
-    "reply_classifier":   {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "ollama_model": "qwen2.5:7b"},
-    "whatsapp_writer":    {"provider": "ollama", "claude_model": "claude-sonnet-4-6", "ollama_model": "qwen2.5:7b"},
+    "email_writer":       {"provider": "ollama", "claude_model": "claude-sonnet-4-6", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "outreach_strategist": {"provider": "ollama", "claude_model": "claude-sonnet-4-6", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b", "claude_code_model": "claude-opus-4-8"},
+    "cover_letter":       {"provider": "ollama", "claude_model": "claude-sonnet-4-6", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "analyzer":           {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "researcher":         {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "quirlbot_humanizer": {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "quirlbot_research":  {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "reply_classifier":   {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "whatsapp_writer":    {"provider": "ollama", "claude_model": "claude-sonnet-4-6", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "autopp_writer":      {"provider": "ollama", "claude_model": "claude-sonnet-4-6", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
+    "sheet_mapper":       {"provider": "ollama", "claude_model": "claude-haiku-4-5-20251001", "gemini_model": _DEF_GEMINI, "ollama_model": "qwen2.5:7b"},
 }
 
 
@@ -101,6 +131,7 @@ async def _resolve_task_config(task_name: str) -> dict:
     defaults = _TASK_DEFAULTS.get(task_name, {
         "provider": "ollama",
         "claude_model": "claude-sonnet-4-6",
+        "gemini_model": _DEF_GEMINI,
         "ollama_model": "qwen2.5:7b",
     })
 
@@ -115,10 +146,20 @@ async def _resolve_task_config(task_name: str) -> dict:
         f"ai_{task_name}_claude_model",
         f"{task_name}_llm_claude_model",
     ]
+    gemini_model_keys = [
+        f"{task_name}_gemini_model",
+        f"ai_{task_name}_gemini_model",
+        f"{task_name}_llm_gemini_model",
+    ]
     ollama_model_keys = [
         f"{task_name}_ollama_model",
         f"ai_{task_name}_ollama_model",
         f"{task_name}_llm_ollama_model",
+    ]
+
+    claude_code_model_keys = [
+        f"{task_name}_claude_code_model",
+        f"ai_{task_name}_claude_code_model",
     ]
 
     provider = None
@@ -127,7 +168,9 @@ async def _resolve_task_config(task_name: str) -> dict:
         if v:
             provider = str(v).strip().lower()
             break
-    if provider not in ("claude", "ollama"):
+    # "claude_code" drives the local `claude` CLI on the user's subscription
+    # (Opus, no API cost). Accepted alongside the metered providers.
+    if provider not in ("claude", "gemini", "ollama", "claude_code"):
         provider = defaults["provider"]
 
     claude_model = None
@@ -138,6 +181,15 @@ async def _resolve_task_config(task_name: str) -> dict:
             break
     if not claude_model:
         claude_model = defaults["claude_model"]
+
+    gemini_model = None
+    for k in gemini_model_keys:
+        v = await _read_setting(k)
+        if v:
+            gemini_model = str(v).strip()
+            break
+    if not gemini_model:
+        gemini_model = defaults.get("gemini_model", _DEF_GEMINI)
 
     ollama_model = None
     for k in ollama_model_keys:
@@ -152,10 +204,24 @@ async def _resolve_task_config(task_name: str) -> dict:
         else:
             ollama_model = defaults["ollama_model"]
 
+    # Model the Claude Code CLI should use. Opus by default (the user wants
+    # Opus quality; the subscription covers it). Only the family matters —
+    # claude_code_client maps it to a `claude --model` alias.
+    claude_code_model = None
+    for k in claude_code_model_keys:
+        v = await _read_setting(k)
+        if v:
+            claude_code_model = str(v).strip()
+            break
+    if not claude_code_model:
+        claude_code_model = defaults.get("claude_code_model", "claude-opus-4-8")
+
     return {
         "provider": provider,
         "claude_model": claude_model,
+        "gemini_model": gemini_model,
         "ollama_model": ollama_model,
+        "claude_code_model": claude_code_model,
     }
 
 
@@ -172,6 +238,8 @@ async def get_task_config(task_name: str) -> dict:
 
 async def provider_status() -> dict:
     claude_ok = await claude_client.is_available()
+    gemini_ok = await gemini_client.is_available()
+    claude_code_ok = await claude_code_client.is_available()
     try:
         ollama_models = await ollama_client.list_models(force=True)
         ollama_ok = bool(ollama_models)
@@ -183,6 +251,15 @@ async def provider_status() -> dict:
         "claude": {
             "available": claude_ok,
             "monthly_spend_usd": await claude_client.get_monthly_spend_usd(),
+        },
+        "claude_code": {
+            # Drives the local `claude` CLI on the subscription — no API spend.
+            "available": claude_code_ok,
+            "monthly_spend_usd": 0.0,
+        },
+        "gemini": {
+            "available": gemini_ok,
+            "monthly_spend_usd": await gemini_client.get_monthly_spend_usd(),
         },
         "ollama": {
             "available": ollama_ok,
@@ -265,112 +342,92 @@ async def _dispatch(
     temperature: float,
     timeout: float,
     max_tokens: int,
+    schema: Optional[dict] = None,
 ) -> Optional[Any]:
     cfg = await get_task_config(task_name)
     provider = cfg["provider"]
 
-    async def _call_claude() -> Optional[Any]:
-        fn = claude_client.generate_json if json_mode else claude_client.generate
-        return await fn(
-            prompt, system=system,
-            model=cfg["claude_model"],
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
+    # Map a provider name -> (callable, model, availability-check). The callable
+    # runs the provider's generate/generate_json with this task's params.
+    def _model_for(name: str) -> str:
+        return {
+            "claude": cfg["claude_model"],
+            "gemini": cfg["gemini_model"],
+            "ollama": cfg["ollama_model"],
+            "claude_code": cfg.get("claude_code_model", "claude-opus-4-8"),
+        }[name]
+
+    def _make_call(name: str):
+        client = {
+            "claude": claude_client,
+            "gemini": gemini_client,
+            "ollama": ollama_client,
+            "claude_code": claude_code_client,
+        }[name]
+        fn = client.generate_json if json_mode else client.generate
+        if name == "ollama":
+            # Ollama client doesn't take max_tokens/schema.
+            async def _run():
+                return await fn(prompt, system=system, model=_model_for(name),
+                                temperature=temperature, timeout=timeout)
+        else:
+            # Pass the JSON schema (structured outputs) only on the json path.
+            extra = {"schema": schema} if (json_mode and schema) else {}
+            async def _run():
+                return await fn(prompt, system=system, model=_model_for(name),
+                                temperature=temperature, max_tokens=max_tokens,
+                                timeout=timeout, **extra)
+        return _run
+
+    _avail = {
+        "claude": claude_client.is_available,
+        "gemini": gemini_client.is_available,
+        "ollama": ollama_client.is_available,
+        "claude_code": claude_code_client.is_available,
+    }
+
+    # Primary = configured provider; fallback = Ollama (local/free), or Claude
+    # when the primary already is Ollama. Preserves prior claude<->ollama behaviour.
+    primary_name = provider
+    fallback_name = "ollama" if provider != "ollama" else "claude"
+
+    async def _attempt(name: str) -> Optional[Any]:
+        model = _model_for(name)
+        started = time.monotonic()
+        err: Optional[str] = None
+        try:
+            res = await _make_call(name)()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[llm] %s call raised: %s", name, e)
+            res, err = None, str(e)[:500]
+        duration_ms = int((time.monotonic() - started) * 1000)
+        cost, in_tok, out_tok = 0.0, 0, 0
+        if res is not None:
+            in_tok, out_tok = _extract_token_counts(name, res)
+            cost = _estimate_cost_usd(name, model, in_tok, out_tok)
+        await _log_call(
+            task_name=task_name, provider=name, model=model,
+            success=res is not None, duration_ms=duration_ms,
+            cost_usd=cost, input_tokens=in_tok, output_tokens=out_tok,
+            error_message=err if res is None else None,
         )
+        return res
 
-    async def _call_ollama() -> Optional[Any]:
-        fn = ollama_client.generate_json if json_mode else ollama_client.generate
-        return await fn(
-            prompt, system=system,
-            model=cfg["ollama_model"],
-            temperature=temperature,
-            timeout=timeout,
-        )
-
-    primary, fallback, primary_name, fallback_name = (
-        (_call_claude, _call_ollama, "claude", "ollama")
-        if provider == "claude"
-        else (_call_ollama, _call_claude, "ollama", "claude")
-    )
-    primary_model = cfg["claude_model"] if primary_name == "claude" else cfg["ollama_model"]
-    fallback_model = cfg["ollama_model"] if primary_name == "claude" else cfg["claude_model"]
-
-    log.info(
-        "[llm] task=%s provider=%s model=%s json=%s",
-        task_name, primary_name, primary_model, json_mode,
-    )
+    log.info("[llm] task=%s provider=%s model=%s json=%s",
+             task_name, primary_name, _model_for(primary_name), json_mode)
 
     # ----- primary call -----
-    started = time.monotonic()
-    primary_error: Optional[str] = None
-    try:
-        result = await primary()
-    except Exception as e:  # noqa: BLE001
-        log.warning("[llm] %s call raised: %s", primary_name, e)
-        result = None
-        primary_error = str(e)[:500]
-
-    duration_ms = int((time.monotonic() - started) * 1000)
-
-    # Compute cost for the log row (Claude only — Ollama is $0).
-    cost = 0.0
-    in_tok, out_tok = 0, 0
-    if primary_name == "claude" and result is not None:
-        in_tok, out_tok = _extract_token_counts("claude", result)
-        cost = _estimate_claude_cost_usd(primary_model, in_tok, out_tok)
-
-    # Always write a log row so the dashboard sees this attempt.
-    await _log_call(
-        task_name=task_name, provider=primary_name, model=primary_model,
-        success=result is not None,
-        duration_ms=duration_ms,
-        cost_usd=cost, input_tokens=in_tok, output_tokens=out_tok,
-        error_message=primary_error if result is None else None,
-    )
-
+    result = await _attempt(primary_name)
     if result is not None:
         return result
 
     # ----- fallback call -----
-    log.warning(
-        "[llm] %s returned no result for task=%s; trying fallback %s",
-        primary_name, task_name, fallback_name,
-    )
-
-    if fallback_name == "claude" and not await claude_client.is_available():
-        log.info("[llm] fallback claude unavailable, giving up")
+    log.warning("[llm] %s returned no result for task=%s; trying fallback %s",
+                primary_name, task_name, fallback_name)
+    if not await _avail[fallback_name]():
+        log.info("[llm] fallback %s unavailable, giving up", fallback_name)
         return None
-    if fallback_name == "ollama" and not await ollama_client.is_available():
-        log.info("[llm] fallback ollama unavailable, giving up")
-        return None
-
-    started = time.monotonic()
-    fb_error: Optional[str] = None
-    try:
-        result = await fallback()
-    except Exception as e:  # noqa: BLE001
-        log.error("[llm] fallback %s also failed: %s", fallback_name, e)
-        result = None
-        fb_error = str(e)[:500]
-
-    duration_ms = int((time.monotonic() - started) * 1000)
-
-    cost = 0.0
-    in_tok, out_tok = 0, 0
-    if fallback_name == "claude" and result is not None:
-        in_tok, out_tok = _extract_token_counts("claude", result)
-        cost = _estimate_claude_cost_usd(fallback_model, in_tok, out_tok)
-
-    await _log_call(
-        task_name=task_name, provider=fallback_name, model=fallback_model,
-        success=result is not None,
-        duration_ms=duration_ms,
-        cost_usd=cost, input_tokens=in_tok, output_tokens=out_tok,
-        error_message=fb_error if result is None else None,
-    )
-
-    return result
+    return await _attempt(fallback_name)
 
 
 # --------------------------------------------------------------------------- #
@@ -400,9 +457,14 @@ async def generate_json(
     temperature: float = 0.7,
     timeout: float = 120.0,
     max_tokens: int = 2000,
+    schema: Optional[dict] = None,
 ) -> Optional[dict]:
+    """Generate JSON. Pass ``schema`` (a JSON Schema) to enable native
+    structured outputs on the Claude path — schema-guaranteed, no regex
+    parsing. Gemini uses JSON mode; Ollama keeps the forgiving parse."""
     return await _dispatch(
         task_name, json_mode=True,
         prompt=prompt, system=system,
         temperature=temperature, timeout=timeout, max_tokens=max_tokens,
+        schema=schema,
     )

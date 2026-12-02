@@ -79,6 +79,120 @@ export async function importLeadsFile(file) {
 }
 
 // ==============================================
+// DATABASE BACKUP & RESTORE (full pg_dump / pg_restore)
+// ==============================================
+
+export async function getBackupStatus() {
+  const { data } = await api.get("/api/backup/status");
+  return data; // { pg_dump, pg_restore, target }
+}
+
+/** Download a full database backup (.dump) via a synthetic download click. */
+export async function exportDatabaseBackup() {
+  const baseURL = api.defaults.baseURL || "";
+  const response = await fetch(`${baseURL}/api/backup/export`, { method: "GET" });
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      detail = (await response.json()).detail || detail;
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(`Backup failed: ${detail}`);
+  }
+  const blob = await response.blob();
+  const cd = response.headers.get("content-disposition") || "";
+  const match = /filename="?([^"]+)"?/i.exec(cd);
+  const filename = match
+    ? match[1]
+    : `eluinstnt_backup_${new Date().toISOString().slice(0, 10)}.dump`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { filename, size: blob.size };
+}
+
+/** Restore the whole database from an uploaded backup file (DESTRUCTIVE). */
+export async function importDatabaseBackup(file) {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  const { data } = await api.post("/api/backup/import", fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 300000,
+  });
+  return data; // { status, detail, warnings }
+}
+
+// ==============================================
+// CRM SHEET SYNC (Google Sheets)
+// ==============================================
+
+export async function getCrmConfig() {
+  const { data } = await api.get("/api/crm/config");
+  return data; // { sheet_url, sheet_tab, has_credentials, service_account_email, llm }
+}
+
+export async function updateCrmConfig(patch) {
+  const { data } = await api.post("/api/crm/config", patch);
+  return data; // updated config
+}
+
+export async function testCrmConnection() {
+  const { data } = await api.post("/api/crm/test", {}, { timeout: 40000 });
+  return data; // { ok, detail, title?, worksheets?, service_account_email? }
+}
+
+export async function runCrmSync() {
+  const { data } = await api.post("/api/crm/sync", {}, { timeout: 600000 });
+  return data; // { ok, detail, written?, tab? }
+}
+
+export async function getEncryptionKeyStatus() {
+  const { data } = await api.get("/api/backup/key/status");
+  return data; // { has_key, source }
+}
+
+/** Download the encryption master key so it can be stored safely. */
+export async function exportEncryptionKey() {
+  const baseURL = api.defaults.baseURL || "";
+  const response = await fetch(`${baseURL}/api/backup/key/export`, { method: "GET" });
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      detail = (await response.json()).detail || detail;
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(`Key export failed: ${detail}`);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "eluinstnt_secret.key";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { size: blob.size };
+}
+
+/** Install an uploaded encryption master key (e.g. restoring on a new machine). */
+export async function importEncryptionKey(file) {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  const { data } = await api.post("/api/backup/key/import", fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
+  return data; // { status, detail }
+}
+
+// ==============================================
 // HEALTH & STATUS
 // ==============================================
 
@@ -129,6 +243,23 @@ export async function getLeadDetail(leadId) {
 /** Delete a lead */
 export async function deleteLead(leadId) {
   const { data } = await api.delete(`/api/leads/${leadId}`);
+  return data;
+}
+
+/** Re-detect intent signals (hiring / tech / funding-news) for one lead */
+export async function refreshLeadSignals(leadId) {
+  const { data } = await api.post(`/api/leads/${leadId}/refresh-signals`);
+  return data;
+}
+
+/** Re-decide the outreach strategy (what email this lead needs) for one lead.
+ *  Pass deep=true for live web research (Claude Code). */
+export async function refreshLeadStrategy(leadId, deep = false) {
+  const { data } = await api.post(
+    `/api/leads/${leadId}/refresh-strategy`,
+    null,
+    { params: { deep } },
+  );
   return data;
 }
 
@@ -192,6 +323,118 @@ export async function getSettings() {
 /** Update a single setting */
 export async function updateSetting(key, value) {
   const { data } = await api.put(`/api/settings/${key}`, { value });
+  return data;
+}
+
+// ==============================================
+// FOLLOW-UP SEQUENCES (multi-touch outreach)
+// ==============================================
+
+/** Aggregate sequence health for the dashboard (active / replied / etc.) */
+export async function getSequenceStats() {
+  const { data } = await api.get("/api/sequences/stats");
+  return data; // { active, replied, completed, stopped, due_soon }
+}
+
+/** Manually stop a lead's follow-up sequence (e.g. you replied by hand). */
+export async function stopLeadSequence(leadId) {
+  const { data } = await api.post(`/api/sequences/${leadId}/stop`);
+  return data; // { stopped: bool }
+}
+
+/** Send the operator-approved reply to a lead's inbound reply, threaded to the
+ *  original email. `body` is the edited suggested_reply text. */
+export async function sendEmailReply(emailId, body) {
+  const { data } = await api.post(`/api/emails/${emailId}/send-reply`, { body });
+  return data; // { ok, to, message_id }
+}
+
+// ==============================================
+// PRONUNCIATION COACH (voice → AI accent feedback)
+// ==============================================
+
+/** Is the audio coach ready (Gemini key configured)? */
+export async function getPronunciationStatus() {
+  const { data } = await api.get("/api/pronunciation/status");
+  return data; // { ready, engine, detail }
+}
+
+/** A small starter word/phrase list for quick practice. */
+export async function getPronunciationWords() {
+  const { data } = await api.get("/api/pronunciation/words");
+  return data; // { words: [{ text, hint }] }
+}
+
+/**
+ * Send a recorded clip for coaching. ``audioBase64`` is raw base64 of a
+ * 16-bit PCM WAV (no data: prefix). AI work is slow-ish, so allow 60s.
+ */
+export async function checkPronunciation({
+  target,
+  audioBase64,
+  mimeType = "audio/wav",
+  accent = "American",
+}) {
+  const { data } = await api.post(
+    "/api/pronunciation/check",
+    {
+      target,
+      audio_base64: audioBase64,
+      mime_type: mimeType,
+      accent,
+    },
+    { timeout: 60000 },
+  );
+  return data; // { target, heard, is_correct, score, verdict, errors[], correct_phonetic, tip }
+}
+
+/** Recent attempts + progress stats (avg, best, today, improvement trend). */
+export async function getPronunciationHistory() {
+  const { data } = await api.get("/api/pronunciation/history");
+  return data; // { recent[], per_word[], stats:{ total, avg_score, best_score, today, trend } }
+}
+
+// ==============================================
+// DELIVERABILITY / INBOX HEALTH
+// ==============================================
+
+/** Check SPF/DKIM/DMARC for the sending domain (defaults to configured email). */
+export async function checkDomainAuth(email) {
+  const { data } = await api.get("/api/deliverability/domain-auth", {
+    params: email ? { email } : {},
+    timeout: 20000,
+  });
+  return data; // { domain, checked, overall, checks:[{state,title,detail,fix}] }
+}
+
+/** Score a draft's inbox-friendliness (0-100, higher better). */
+export async function spamCheck({ subject = "", body = "" }) {
+  const { data } = await api.post("/api/deliverability/spam-check", { subject, body });
+  return data; // { score, rating, issues:[{severity,title,fix}] }
+}
+
+/** Bounce rate, suppression count, and safe-volume advice. */
+export async function getInboxHealth() {
+  const { data } = await api.get("/api/deliverability/health");
+  return data;
+}
+
+export async function getSuppressions(limit = 200) {
+  const { data } = await api.get("/api/deliverability/suppressions", {
+    params: { limit },
+  });
+  return data; // { suppressions: [{ email, reason, created_at }] }
+}
+
+export async function addSuppression(email, reason = "manual") {
+  const { data } = await api.post("/api/deliverability/suppressions", { email, reason });
+  return data;
+}
+
+export async function removeSuppression(email) {
+  const { data } = await api.delete(
+    `/api/deliverability/suppressions/${encodeURIComponent(email)}`,
+  );
   return data;
 }
 
@@ -324,19 +567,178 @@ export async function updateAITaskConfig(taskName, patch) {
   return data;
 }
 
-export async function getMailerStatus() {
-  const { data } = await api.get("/api/mailer/status");
+// Provider API keys + connection test are app-wide (stored encrypted). These
+// thin aliases reuse the same backend endpoints the AutoPP screen uses, so the
+// key set here is the key every Claude/Gemini task uses.
+export async function setProviderApiKey(provider, apiKey) {
+  return setAutoPPApiKey(apiKey, provider); // { provider, has_key }
+}
+
+export async function getProviderConnection(provider, test = false) {
+  return getAutoPPConnection(test, provider); // { provider, has_key, connected, detail }
+}
+
+// =============================================================================
+// AUTOPP — daily social-post engine
+// =============================================================================
+// run/preview can exceed the default 30s timeout (best-of-N + image), so those
+// two calls pass a longer per-request timeout instead of polling.
+
+export async function getAutoPPStats() {
+  const { data } = await api.get("/api/autopp/stats");
+  return data; // { today, total, next_run, enabled }
+}
+
+export async function getAutoPPPosts(limit = 20) {
+  const { data } = await api.get("/api/autopp/posts", { params: { limit } });
+  return data; // { posts: [{ id, topic, status, mode, created_at, preview }] }
+}
+
+export async function getAutoPPSettings() {
+  const { data } = await api.get("/api/autopp/settings");
+  return data; // { enabled, post_time, post_mode, content_mode, writer:{provider,model} }
+}
+
+export async function updateAutoPPSettings(patch) {
+  const { data } = await api.post("/api/autopp/settings", patch);
+  return data; // updated settings object
+}
+
+// Fire a sample post at the configured Make/Zapier webhook to confirm the pipe.
+export async function testAutoPPWebhook(provider = "make") {
+  const { data } = await api.post("/api/autopp/test-webhook", { provider });
+  return data; // { status, detail, error }
+}
+
+export async function runAutoPPNow(dryRun = false) {
+  const { data } = await api.post(
+    "/api/autopp/run",
+    { dry_run: dryRun },
+    { timeout: 180000 },
+  );
+  return data; // { topic, body, image_path, status, post_id, mode, engine, detail, error }
+}
+
+export async function previewAutoPPWeek(n = 7) {
+  const { data } = await api.post(
+    "/api/autopp/preview",
+    { n },
+    { timeout: 300000 },
+  );
+  return data; // { posts: [{ topic, body }] }
+}
+
+export async function setAutoPPApiKey(apiKey, provider = "claude") {
+  const { data } = await api.post("/api/autopp/apikey", { api_key: apiKey, provider });
+  return data; // { provider, has_key }
+}
+
+// test=true makes a live ping (a few seconds); default is a cheap check.
+export async function getAutoPPConnection(test = false, provider = "claude") {
+  const { data } = await api.get("/api/autopp/connection", {
+    params: { test, provider },
+    timeout: test ? 30000 : 10000,
+  });
+  return data; // { provider, has_key, connected, detail, model? }
+}
+
+export async function getAutoPPLibrary() {
+  const { data } = await api.get("/api/autopp/library");
+  return data; // { total, posted, remaining, recent: [...] }
+}
+
+export async function uploadAutoPPLibrary(posts) {
+  const { data } = await api.post(
+    "/api/autopp/library/upload",
+    { posts },
+    { timeout: 60000 },
+  );
+  return data; // { total, posted, remaining, added, skipped }
+}
+
+// --- AutoPP social connections (LinkedIn + Facebook OAuth login) -----------
+// The /connect/* endpoints back the "official" post mode. Connect status drives
+// the Settings panels; the actual login happens in a popup pointed at the
+// backend /start endpoint (which 302s to LinkedIn/Facebook).
+
+export async function getAutoPPConnections() {
+  const { data } = await api.get("/api/autopp/connect/status");
+  return data; // { linkedin: {...}, facebook: {...} }
+}
+
+export async function saveLinkedInConfig(patch) {
+  const { data } = await api.post("/api/autopp/connect/linkedin/config", patch);
+  return data; // connection status
+}
+
+export async function getLinkedInTargets() {
+  const { data } = await api.get("/api/autopp/connect/linkedin/targets");
+  return data; // { targets: [{ type, urn, org_id, name }] }
+}
+
+export async function setLinkedInTarget(target) {
+  const { data } = await api.post("/api/autopp/connect/linkedin/target", target);
+  return data; // connection status
+}
+
+export async function disconnectLinkedIn() {
+  const { data } = await api.post("/api/autopp/connect/linkedin/disconnect");
+  return data; // connection status
+}
+
+export async function saveFacebookConfig(patch) {
+  const { data } = await api.post("/api/autopp/connect/facebook/config", patch);
+  return data; // connection status
+}
+
+export async function getFacebookPages() {
+  const { data } = await api.get("/api/autopp/connect/facebook/pages");
+  return data; // { pages: [{ id, name }] }
+}
+
+export async function setFacebookPage(pageId) {
+  const { data } = await api.post("/api/autopp/connect/facebook/page", { page_id: pageId });
+  return data; // connection status
+}
+
+export async function disconnectFacebook() {
+  const { data } = await api.post("/api/autopp/connect/facebook/disconnect");
+  return data; // connection status
+}
+
+// The OAuth login popup must hit the backend directly (it 302s to the provider).
+// Returns the absolute URL to open in a popup window.
+export function autoPPConnectStartUrl(provider) {
+  return `${api.defaults.baseURL}/api/autopp/connect/${provider}/start`;
+}
+
+// All Mailer reads/sends take an optional account_id (0 = the .env Default
+// account). The Mailer screen passes whichever account the user picked.
+export async function getMailerStatus(accountId = 0) {
+  const { data } = await api.get("/api/mailer/status", {
+    params: { account_id: accountId },
+  });
   return data;
 }
 
-export async function getMailerInbox(limit = 50) {
-  const { data } = await api.get("/api/mailer/inbox", { params: { limit } });
+export async function getMailerInbox(limit = 50, accountId = 0) {
+  const { data } = await api.get("/api/mailer/inbox", {
+    params: { limit, account_id: accountId },
+  });
   return data;
 }
 
-export async function getMailerMessage(uid) {
+export async function getMailerSent(limit = 50, accountId = 0) {
+  const { data } = await api.get("/api/mailer/sent", {
+    params: { limit, account_id: accountId },
+  });
+  return data;
+}
+
+export async function getMailerMessage(uid, accountId = 0, folder = "inbox") {
   const { data } = await api.get(
     `/api/mailer/inbox/${encodeURIComponent(uid)}`,
+    { params: { account_id: accountId, folder } },
   );
   return data;
 }
@@ -349,6 +751,7 @@ export async function sendManualEmail({
   attachments = [],
   use_signature = true,
   signature_override = null,
+  account_id = 0,
 }) {
   const fd = new FormData();
   fd.append("to", to);
@@ -362,6 +765,7 @@ export async function sendManualEmail({
   if (signature_override !== null && signature_override !== undefined) {
     fd.append("signature_override", signature_override);
   }
+  fd.append("account_id", String(account_id ?? 0));
 
   for (const file of attachments || []) {
     // The field name MUST be ``files`` (matches the FastAPI parameter).
@@ -393,6 +797,142 @@ export async function setMailerSignature(text) {
   return data.signature || "";
 }
 
+// --- Signature templates + per-account default ---
+// Returns { templates: [{id,name,body}], account_defaults: {accId: sigId},
+// default_signature: "<global signature text>" }.
+export async function listSignatureTemplates() {
+  const { data } = await api.get("/api/mailer/signatures");
+  return data;
+}
+
+export async function createSignatureTemplate(name, body) {
+  const { data } = await api.post("/api/mailer/signatures", { name, body });
+  return data.template;
+}
+
+export async function updateSignatureTemplate(id, name, body) {
+  const { data } = await api.put(`/api/mailer/signatures/${id}`, { name, body });
+  return data.template;
+}
+
+export async function deleteSignatureTemplate(id) {
+  const { data } = await api.delete(`/api/mailer/signatures/${id}`);
+  return data;
+}
+
+// signatureId 0 = use the Default/global signature for this account.
+export async function setAccountSignature(accountId, signatureId) {
+  const { data } = await api.put(
+    `/api/mailer/accounts/${accountId}/signature`,
+    { signature_id: signatureId },
+  );
+  return data.account_defaults;
+}
+
+// --- Personal accounts + CV (job applications) ---
+export async function setAccountPersonal(accountId, isPersonal) {
+  const { data } = await api.put(`/api/mailer/accounts/${accountId}/personal`, {
+    is_personal: isPersonal,
+  });
+  return data;
+}
+
+export async function uploadAccountCv(accountId, file) {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  const { data } = await api.post(`/api/mailer/accounts/${accountId}/cv`, fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
+  return data;
+}
+
+// Generate a tailored cover letter for a software lead (preview, not sent).
+export async function generateCoverLetter(leadId, accountId) {
+  const { data } = await api.post(`/api/leads/${leadId}/cover-letter`, {
+    account_id: accountId,
+  });
+  return data; // { subject, body }
+}
+
+// Send the cover letter + CV to the lead from a personal account.
+export async function sendLeadApplication(leadId, { account_id, subject, body }) {
+  const { data } = await api.post(`/api/leads/${leadId}/send-application`, {
+    account_id,
+    subject,
+    body,
+  });
+  return data; // { ok, error, message_id }
+}
+
+// Send a sample cover letter (CV attached) to your own inbox to preview the
+// writer. Returns { ok, error, to, subject, body }.
+export async function sendTestApplication(accountId, toEmail) {
+  const { data } = await api.post("/api/applications/test", {
+    account_id: accountId,
+    to_email: toEmail || null,
+  });
+  return data;
+}
+
+// Bulk apply to all eligible software leads.
+export async function getApplicationsPreview() {
+  const { data } = await api.get("/api/applications/preview");
+  return data; // { eligible }
+}
+
+export async function startBulkApply(accountId, ratePerMin = 20) {
+  const { data } = await api.post("/api/applications/bulk/start", {
+    account_id: accountId,
+    rate_per_min: ratePerMin,
+  });
+  return data; // { job_id, job }
+}
+
+export async function getBulkApplyProgress(jobId, sinceSeq = 0) {
+  const { data } = await api.get(`/api/applications/bulk/${jobId}`, {
+    params: { since_seq: sinceSeq },
+  });
+  return data;
+}
+
+export async function cancelBulkApply(jobId) {
+  const { data } = await api.post(`/api/applications/bulk/${jobId}/cancel`);
+  return data;
+}
+
+// --- Multiple sending/reading accounts ---
+// Returns { accounts: [{id, label, email, is_env, configured, ...}], active_id }.
+// id 0 is the read-only ".env Default" account.
+export async function listMailerAccounts() {
+  const { data } = await api.get("/api/mailer/accounts");
+  return data;
+}
+
+// Verify SMTP+IMAP login for credentials WITHOUT saving. Returns the same
+// shape as the status endpoint ({ smtp_ok, imap_ok, smtp_error, ... }).
+export async function testMailerAccount(account) {
+  const { data } = await api.post("/api/mailer/accounts/test", account);
+  return data;
+}
+
+// Only email + password are required; host/port auto-detect server-side.
+export async function addMailerAccount(account) {
+  const { data } = await api.post("/api/mailer/accounts", account);
+  return data.account;
+}
+
+export async function deleteMailerAccount(accountId) {
+  const { data } = await api.delete(`/api/mailer/accounts/${accountId}`);
+  return data;
+}
+
+export async function setActiveMailerAccount(accountId) {
+  const { data } = await api.post("/api/mailer/accounts/active", {
+    account_id: accountId,
+  });
+  return data.active_id;
+}
+
 // AI Usage dashboard — single round trip returns everything the
 // Settings UI needs (totals + per-task breakdown + recent calls).
 export async function getAiUsage() {
@@ -406,6 +946,516 @@ export async function getAiUsage() {
 export async function resetAiUsage() {
   const { data } = await api.post("/api/ai-usage/reset");
   return data;
+}
+
+// =============================================================================
+// BULK SEND (status-aware)  +  TRACKING DIAGNOSTIC
+// =============================================================================
+
+export async function bulkSendPreview(filter = {}) {
+  const { data } = await api.post("/api/bulk-send/preview", filter);
+  return data;
+}
+
+export async function bulkSendStart({
+  filter = {},
+  ratePerMin = 30,
+  dailyCap = null,
+  trackOpen = true,
+  trackReply = true,
+  fromName = "Alex",
+} = {}) {
+  const { data } = await api.post("/api/bulk-send/start", {
+    filter,
+    rate_per_min: ratePerMin,
+    daily_cap: dailyCap,
+    track_open: trackOpen,
+    track_reply: trackReply,
+    from_name: fromName,
+  });
+  return data;
+}
+
+export async function bulkSendProgress(jobId, sinceSeq = 0) {
+  const { data } = await api.get(
+    `/api/bulk-send/${encodeURIComponent(jobId)}/progress`,
+    { params: { since_seq: sinceSeq } },
+  );
+  return data;
+}
+
+export async function bulkSendCancel(jobId) {
+  const { data } = await api.post(
+    `/api/bulk-send/${encodeURIComponent(jobId)}/cancel`,
+  );
+  return data;
+}
+
+export async function getTrackingDiagnostic() {
+  const { data } = await api.get("/api/tracking/diagnostic");
+  return data;
+}
+
+export async function repairTracking() {
+  const { data } = await api.post("/api/tracking/repair");
+  return data;
+}
+
+// =============================================================================
+// FREEZONER — Upwork analyzer + proposal writer
+// =============================================================================
+
+export async function freezonerListProfiles() {
+  const { data } = await api.get("/api/freezoner/profiles");
+  return data.profiles;
+}
+
+export async function freezonerCreateProfile(body) {
+  const { data } = await api.post("/api/freezoner/profiles", body);
+  return data;
+}
+
+export async function freezonerUpdateProfile(id, body) {
+  const { data } = await api.put(`/api/freezoner/profiles/${id}`, body);
+  return data;
+}
+
+export async function freezonerDeleteProfile(id) {
+  const { data } = await api.delete(`/api/freezoner/profiles/${id}`);
+  return data;
+}
+
+export async function freezonerUploadCv(id, file) {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  const { data } = await api.post(`/api/freezoner/profiles/${id}/cv`, fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 120_000, // extraction + OCR for a scanned PDF can take a while
+  });
+  return data; // serialized profile; data.extract_error set when unreadable
+}
+
+export async function freezonerDeleteCv(id) {
+  const { data } = await api.delete(`/api/freezoner/profiles/${id}/cv`);
+  return data;
+}
+
+export async function freezonerAnalyze(profileId, imageBlobs) {
+  const fd = new FormData();
+  fd.append("profile_id", String(profileId));
+  // Accepts one blob or an array of them (several screenshots of one job).
+  const blobs = Array.isArray(imageBlobs) ? imageBlobs : [imageBlobs];
+  blobs.forEach((b, i) =>
+    fd.append("images", b, b.name || `upwork-job-${i + 1}.png`),
+  );
+  const { data } = await api.post("/api/freezoner/analyze", fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+    // Convinea (Claude Code / Opus, reads the screenshot via the Read tool) can run longer
+    // than the API path — match the backend's 240s ceiling.
+    timeout: 250_000,
+  });
+  return data;
+}
+
+export async function freezonerGenerateProposal({
+  profileId,
+  parsedJob,
+  fitReasons = [],
+  strategy = null,
+  mirrorPhrases = [],
+  bidRecommendation = null,
+  tone = "warm-direct",
+  length = "auto",
+  saveAnalysisId = null,
+}) {
+  const { data } = await api.post(
+    "/api/freezoner/proposal",
+    {
+      profile_id: profileId,
+      parsed_job: parsedJob,
+      fit_reasons: fitReasons,
+      strategy,
+      mirror_phrases: mirrorPhrases,
+      bid_recommendation: bidRecommendation,
+      tone,
+      length,
+      save_analysis_id: saveAnalysisId,
+    },
+    { timeout: 200_000 },
+  );
+  return data;
+}
+
+export async function freezonerGenerateMilestones({
+  profileId,
+  parsedJob,
+  fitReasons = [],
+  proposal = "",
+  saveAnalysisId = null,
+}) {
+  const { data } = await api.post(
+    "/api/freezoner/milestones",
+    {
+      profile_id: profileId,
+      parsed_job: parsedJob,
+      fit_reasons: fitReasons,
+      proposal,
+      save_analysis_id: saveAnalysisId,
+    },
+    { timeout: 200_000 },
+  );
+  return data; // { ok, currency, total, approach, milestones:[...], model_used }
+}
+
+export async function freezonerHistory({ profileId = null, limit = 30 } = {}) {
+  const params = { limit };
+  if (profileId) params.profile_id = profileId;
+  const { data } = await api.get("/api/freezoner/history", { params });
+  return data.history;
+}
+
+/** Mark a sent proposal's outcome. Pass any subset of
+ * { applied, got_reply, got_interview, got_hire }. */
+export async function freezonerSetOutcome(analysisId, outcome) {
+  const { data } = await api.patch(
+    `/api/freezoner/analyses/${analysisId}/outcome`,
+    outcome,
+  );
+  return data;
+}
+
+/** End-to-end Claude reachability check. Returns { ok, checks: [{name, ok, message}, ...] } */
+export async function freezonerDiagnose() {
+  const { data } = await api.get("/api/freezoner/diagnose", {
+    timeout: 30_000,
+  });
+  return data;
+}
+
+/** Which engine FreeZoner uses. Returns
+ *  { engine, claude_code_available, api_key_set, options }. */
+export async function freezonerGetEngine() {
+  const { data } = await api.get("/api/freezoner/engine");
+  return data;
+}
+
+/** Switch engine ("claude_code" | "api"). Returns the updated status. */
+export async function freezonerSetEngine(engine) {
+  const { data } = await api.put("/api/freezoner/engine", { engine });
+  return data;
+}
+
+// ==============================================
+// FIMA — AI UI/UX design assistant (Phase 1: inputs)
+// ==============================================
+
+export async function fimaGetEngine() {
+  const { data } = await api.get("/api/fima/engine");
+  return data; // { engine, claude_code_available, api_key_set, options }
+}
+
+export async function fimaSetEngine(engine) {
+  const { data } = await api.put("/api/fima/engine", { engine });
+  return data;
+}
+
+export async function fimaListRuns() {
+  const { data } = await api.get("/api/fima/runs");
+  return data.runs;
+}
+
+export async function fimaCreateRun(fields = {}) {
+  const { data } = await api.post("/api/fima/runs", fields);
+  return data.run;
+}
+
+/** FimaOP: turn a Figma link into a production-grade, runnable project in the
+ *  chosen framework. Creates a NEW run and runs the staged acquire -> plan ->
+ *  build -> visual-verify pipeline in the background. Poll fimaGetThread. */
+export async function fimaOpRun({ figmaUrl, nodeId = "", platform = "web", target = "nextjs", figmaToken = null, faithful = false, refresh = false, pixelPerfect = false, figmaMcp = false }) {
+  const { data } = await api.post("/api/fima/runs/fimaop", {
+    figma_url: figmaUrl,
+    node_id: nodeId,
+    platform,
+    target,
+    figma_token: figmaToken,
+    faithful,
+    refresh,
+    pixel_perfect: pixelPerfect,
+    figma_mcp: figmaMcp,
+  });
+  return data; // { run, status }
+}
+
+/** FimaOP from an uploaded export bundle (plugin .fimaop.json or a decoded .fig).
+ *  No token, no Figma API. `bundle` is a fimaop-export-v1 object. */
+export async function fimaOpBundle({ bundle, platform = "web", target = "react" }) {
+  const fd = new FormData();
+  fd.append("file", new Blob([JSON.stringify(bundle)], { type: "application/json" }), "bundle.fimaop.json");
+  fd.append("platform", platform);
+  fd.append("target", target);
+  const { data } = await api.post("/api/fima/runs/fimaop-bundle", fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 300_000,
+  });
+  return data; // { run, status }
+}
+
+/** Quick Generate: one item + platform ("web" | "mobile") creates a NEW design
+ *  and starts building it in FIMA's house style. mode "flow" (default) plans the
+ *  full multi-screen set and assembles one artboard; "single" builds one screen.
+ *  Returns the new run; poll the thread (fimaGetThread) for the live build. */
+export async function fimaQuickGenerate(item, platform = "web", mode = "flow") {
+  const { data } = await api.post("/api/fima/runs/quick", { item, platform, mode });
+  return data; // { run, status }
+}
+
+export async function fimaGetRun(runId) {
+  const { data } = await api.get(`/api/fima/runs/${runId}`);
+  return data; // { run, inputs }
+}
+
+export async function fimaPatchRun(runId, fields) {
+  const { data } = await api.patch(`/api/fima/runs/${runId}`, fields);
+  return data.run;
+}
+
+export async function fimaDeleteRun(runId) {
+  const { data } = await api.delete(`/api/fima/runs/${runId}`);
+  return data;
+}
+
+/** Upload one or more input files (screenshots, HTML/CSS, others). */
+export async function fimaUploadInputs(runId, files) {
+  const fd = new FormData();
+  for (const f of files || []) fd.append("files", f, f.name);
+  const { data } = await api.post(`/api/fima/runs/${runId}/inputs`, fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 120_000,
+  });
+  return data.inputs;
+}
+
+export async function fimaDeleteInput(inputId) {
+  const { data } = await api.delete(`/api/fima/inputs/${inputId}`);
+  return data;
+}
+
+/** <img src> URL for an uploaded image input. */
+export function fimaInputImageUrl(inputId) {
+  const base = api.defaults.baseURL || "";
+  return `${base}/api/fima/inputs/${inputId}/image`;
+}
+
+/** Generate a fresh HTML design for a run (returns the new output version). */
+export async function fimaGenerate(runId, matchExactly = false) {
+  const { data } = await api.post(
+    `/api/fima/runs/${runId}/generate`,
+    {},
+    { params: { match_exactly: matchExactly }, timeout: 620_000 }, // > backend 600s ceiling
+  );
+  return data; // { output, engine, model }
+}
+
+/** All generated versions for a run, newest first. */
+export async function fimaGetOutputs(runId) {
+  const { data } = await api.get(`/api/fima/runs/${runId}/outputs`);
+  return data.outputs;
+}
+
+/**
+ * Update an existing version with a change instruction (surgical edit, keeps
+ * the rest intact). Returns the new version.
+ */
+/** FIMA's editable design playbook (injected into every generation). */
+export async function fimaGetPlaybook() {
+  const { data } = await api.get("/api/fima/playbook");
+  return data; // { playbook, default, customized }
+}
+
+export async function fimaSavePlaybook(playbook) {
+  const { data } = await api.put("/api/fima/playbook", { playbook });
+  return data;
+}
+
+export async function fimaResetPlaybook() {
+  const { data } = await api.post("/api/fima/playbook/reset");
+  return data;
+}
+
+export async function fimaRefine(runId, instruction, baseVersionId = null, files = [], matchExactly = false) {
+  const fd = new FormData();
+  fd.append("instruction", instruction);
+  if (baseVersionId != null) fd.append("base_version_id", String(baseVersionId));
+  fd.append("match_exactly", String(matchExactly));
+  for (const f of files || []) fd.append("files", f, f.name);
+  const { data } = await api.post(`/api/fima/runs/${runId}/refine`, fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 620_000,
+  });
+  return data; // { output, engine, model, applied }
+}
+
+/** Instant PNG export of the latest design via a synthetic download click.
+ *  mode "artboard" -> one full-page 2x PNG; mode "screens" -> a .zip of one
+ *  cropped PNG per screen. No project scaffold, no gh, no Convinea/Opus. */
+export async function fimaExportPng(runId, mode = "artboard") {
+  const baseURL = api.defaults.baseURL || "";
+  const response = await fetch(`${baseURL}/api/fima/runs/${runId}/export/png`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode }),
+  });
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      detail = (await response.json()).detail || detail;
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(detail);
+  }
+
+  const blob = await response.blob();
+  const cd = response.headers.get("content-disposition") || "";
+  const match = /filename="?([^"]+)"?/i.exec(cd);
+  const filename = match
+    ? match[1]
+    : mode === "screens"
+      ? "fima-screens.zip"
+      : "fima.png";
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+  return { filename, size: blob.size };
+}
+
+// --- Conversational FIMA (chat + self-screenshot agent) ---
+
+/** Send a chat message; the agent builds/refines + self-corrects in the
+ *  background. Poll fimaGetThread for the live thread + status. */
+export async function fimaSendChat(runId, message, matchExactly = false) {
+  const { data } = await api.post(`/api/fima/runs/${runId}/chat`, {
+    message,
+    match_exactly: matchExactly,
+  });
+  return data; // { status: "running", run_id }
+}
+
+/** The full chat thread + live turn status + all design versions, in one call. */
+export async function fimaGetThread(runId) {
+  const { data } = await api.get(`/api/fima/runs/${runId}/messages`);
+  return data; // { messages, status, status_detail, outputs }
+}
+
+/** URL for a self-screenshot the agent took (chat thumbnail). */
+export function fimaMessageShotUrl(messageId) {
+  const base = api.defaults.baseURL || "";
+  return `${base}/api/fima/messages/${messageId}/shot`;
+}
+
+// --- FIMA IMPORT (bring an existing design in) ---
+
+/** Import an existing design into a run (kind: 'html' | 'url' | 'figma'). */
+export async function fimaImport(runId, source) {
+  const { data } = await api.post(`/api/fima/runs/${runId}/import`, source);
+  return data; // { status: "running", run_id }
+}
+
+/** Import a .zip (safely unpacked + detected server-side). */
+export async function fimaImportZip(runId, file, mode = "faithful") {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  fd.append("mode", mode);
+  const { data } = await api.post(`/api/fima/runs/${runId}/import-zip`, fd, {
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 620_000,
+  });
+  return data; // { status: "running", run_id }
+}
+
+/** Whether a Figma token is saved (+ last 4 chars for a masked display). */
+export async function fimaFigmaStatus() {
+  const { data } = await api.get("/api/fima/figma/status");
+  return data; // { connected, last4 }
+}
+
+/** Save a Figma personal access token (stored encrypted). */
+export async function fimaSetFigmaToken(token) {
+  const { data } = await api.put("/api/fima/figma/token", { token });
+  return data; // { connected, last4 }
+}
+
+/** Clear the saved Figma token. */
+export async function fimaDeleteFigmaToken() {
+  const { data } = await api.delete("/api/fima/figma/token");
+  return data; // { connected:false }
+}
+
+/** Validate a token via GET /v1/me. Pass a pasted token, or omit to check the
+ *  saved one. Returns { status: valid|invalid|ratelimited|unreachable|none, handle, email }. */
+export async function fimaFigmaVerify(token) {
+  const { data } = await api.post("/api/fima/figma/verify", { token: token || null });
+  return data;
+}
+
+// --- FIMA OUTPUT (real projects) + GitHub ---
+
+/** Output formats FIMA can produce. */
+export async function fimaListFormats() {
+  const { data } = await api.get("/api/fima/formats");
+  return data.formats;
+}
+
+/** Whether the gh CLI is installed + signed in, and as who. */
+export async function fimaGithubStatus() {
+  const { data } = await api.get("/api/fima/github/status");
+  return data; // { gh_available, connected, user, error }
+}
+
+/** Scaffold a real project from a finished design in a chosen format. */
+export async function fimaExport(runId, format, sourceOutputId = null) {
+  const { data } = await api.post(`/api/fima/runs/${runId}/export`, {
+    format,
+    source_output_id: sourceOutputId,
+  });
+  return data.project;
+}
+
+/** All generated projects for a run (poll for status). */
+export async function fimaListProjects(runId) {
+  const { data } = await api.get(`/api/fima/runs/${runId}/projects`);
+  return data.projects;
+}
+
+/** One project + its file tree. */
+export async function fimaGetProject(projectId) {
+  const { data } = await api.get(`/api/fima/projects/${projectId}`);
+  return data; // { project, files }
+}
+
+/** Save the project to GitHub (create repo first time, PR after). */
+export async function fimaPushProject(projectId) {
+  const { data } = await api.post(`/api/fima/projects/${projectId}/push`);
+  return data; // { status: "pushing", project_id }
+}
+
+export async function fimaDeleteProject(projectId) {
+  const { data } = await api.delete(`/api/fima/projects/${projectId}`);
+  return data;
+}
+
+/** URL to download a generated project as a .zip. */
+export function fimaProjectDownloadUrl(projectId) {
+  const base = api.defaults.baseURL || "";
+  return `${base}/api/fima/projects/${projectId}/download`;
 }
 
 export default api;

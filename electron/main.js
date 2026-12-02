@@ -8,7 +8,7 @@
  * - App lifecycle (ready, close, quit)
  */
 
-import { app, BrowserWindow, globalShortcut } from 'electron';
+import { app, BrowserWindow, globalShortcut, shell } from 'electron';
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
@@ -158,7 +158,23 @@ function createWindow() {
   // allow-same-origin), but defend in depth at the window level too:
   //  * deny any attempt to open a new window
   //  * block navigation away from our own app (dev server / built index)
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    // Never open a new IN-APP window (defends the untrusted FIMA preview), but
+    // send genuine external http/https links — the LinkedIn/Facebook OAuth
+    // login and the developer-portal links — to the user's REAL browser. That
+    // is where the login actually works: LinkedIn refuses embedded webviews,
+    // and window.open is otherwise denied here, which is why the Connect button
+    // appeared to do nothing.
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        shell.openExternal(url);
+      }
+    } catch {
+      /* malformed url — ignore */
+    }
+    return { action: 'deny' };
+  });
   mainWindow.webContents.on('will-navigate', (event, url) => {
     const allowed = isDev
       ? url.startsWith('http://localhost:5173')

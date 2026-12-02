@@ -17,6 +17,7 @@ Endpoints (Module 1):
 from __future__ import annotations
 
 import os
+import re
 import json
 import logging
 from datetime import datetime, date, timedelta
@@ -36,14 +37,29 @@ from db import migrations as db_migrations
 # Background workers (real pipeline implementation)
 from workers import pipeline as pipeline_worker
 from workers import bulk_sender as bulk_sender_worker
+from workers import bulk_status_sender
+from workers import freezoner as freezoner_worker
 from workers import registry as task_registry
 from workers import sender as sender_worker
 from workers import tracker as reply_tracker
+from workers import sequences as followup_sequences
+from workers import tracking_diagnostic
 from workers import ollama_client as ollama_client
 from workers import llm_client, claude_client
 from workers import leads_io
 from workers import whatsapp_writer
 from workers import mailer
+from workers import email_accounts
+from workers import signatures
+from workers import cover_letter
+from workers.autopp import scheduler as autopp_scheduler
+from routers import autopp as autopp_router
+from routers import autopp_connect as autopp_connect_router
+from routers import backup as backup_router
+from routers import crm as crm_router
+from routers import pronunciation as pronunciation_router
+from routers import deliverability as deliverability_router
+from routers import fima as fima_router
 from workers.quirlbot_prompt import (
     DEFAULT_PLAYBOOK,
     HUMANFORGE_SYSTEM,
@@ -81,9 +97,19 @@ async def lifespan(app: FastAPI):
         # columns added in later versions are always present, even on
         # installs that were initialized before those features existed.
         await db_migrations.run()
+        # Encrypt any API keys still stored as plaintext (one-time, idempotent).
+        import security
+        await security.migrate_plaintext_secrets()
         # Start the IMAP reply-tracker loop. It self-disables cleanly if
         # SMTP/IMAP credentials are missing, so this is always safe.
         reply_tracker.start()
+        # Follow-up sequence scheduler. Sends multi-touch follow-ups on a
+        # cadence and auto-stops when a lead replies. Self-disables cleanly
+        # when followups_enabled=false or SMTP isn't configured.
+        followup_sequences.start()
+        # AutoPP daily post scheduler. Self-disables cleanly when
+        # autopp_enabled=false or required keys are missing, so always safe.
+        autopp_scheduler.start()
         print("[EluInstnt] ✓ Backend ready on http://localhost:8000")
     except Exception as e:
         print(f"[EluInstnt] ✗ Startup failed: {e}")
@@ -94,6 +120,8 @@ async def lifespan(app: FastAPI):
     # --- SHUTDOWN ---
     print("[EluInstnt] Shutting down...")
     reply_tracker.stop()
+    followup_sequences.stop()
+    autopp_scheduler.stop()
     # Cancel any pipeline workers that are still in-flight so their
     # asyncio tasks exit cleanly before we close the DB pool.
     task_registry.cancel_all()
@@ -120,6 +148,16 @@ app.add_middleware(
     allow_methods=["*"],           # Allow all HTTP methods
     allow_headers=["*"],           # Allow all headers
 )
+
+# Feature routers — kept out of this (~2,500-line) module. AutoPP owns
+# everything under /api/autopp.
+app.include_router(autopp_router.router)
+app.include_router(autopp_connect_router.router)
+app.include_router(backup_router.router)
+app.include_router(crm_router.router)
+app.include_router(pronunciation_router.router)
+app.include_router(deliverability_router.router)
+app.include_router(fima_router.router)
 
 
 # ==============================================
@@ -466,10 +504,19 @@ async def get_leads(
     country: str = None,
     business_type: str = None,
     search: str = None,
+    is_software: bool = None,
+    has_signal: bool = None,
+    min_realness: int = None,
+    sort: str = "recent",
 ):
     """
     Get paginated leads list, sorted by created_at DESC (newest first).
-    Supports filtering by status, country, business_type, and search.
+    Supports filtering by status, country, business_type, search, and
+    is_software (the "Software / App-Dev Companies" flag).
+
+    ``has_signal=true`` keeps only leads with a fresh intent signal
+    (signal_score > 0). ``sort=signal`` orders the hottest leads first,
+    so the user can work the timing-triggered leads before they go stale.
     """
     try:
         # Build dynamic query with filters
@@ -487,6 +534,11 @@ async def get_leads(
             params.append(business_type)
             param_idx += 1
 
+        if is_software is not None:
+            conditions.append(f"l.is_software_lead = ${param_idx}")
+            params.append(is_software)
+            param_idx += 1
+
         if search:
             conditions.append(
                 f"(l.business_name ILIKE ${param_idx} OR l.email ILIKE ${param_idx} OR l.name ILIKE ${param_idx})"
@@ -498,6 +550,15 @@ async def get_leads(
             # Filter by email status — join with emails table
             conditions.append(f"e.status = ${param_idx}")
             params.append(status)
+            param_idx += 1
+
+        if has_signal:
+            conditions.append("l.signal_score > 0")
+
+        if min_realness is not None:
+            # Filter out likely-fake/low-quality leads by realness score (0-100).
+            conditions.append(f"l.realness_score >= ${param_idx}")
+            params.append(min_realness)
             param_idx += 1
 
         where_clause = " AND ".join(conditions)
@@ -529,7 +590,7 @@ async def get_leads(
                 SELECT id FROM website_analysis WHERE lead_id = l.id LIMIT 1
             ) wa ON true
             {where_clause}
-            ORDER BY l.created_at DESC
+            ORDER BY {"l.signal_score DESC, " if sort == "signal" else ("l.realness_score DESC NULLS LAST, " if sort == "realness" else "")}l.created_at DESC
             LIMIT ${param_idx} OFFSET ${param_idx + 1}
         """
         params.extend([per_page, offset])
@@ -565,21 +626,155 @@ async def get_lead_detail(lead_id: int):
             lead_id
         )
 
-        # Get all emails for this lead
+        # Get all emails for this lead. Ordered by sequence_step so the
+        # initial cold email and its follow-up touches read as a thread.
         emails = await fetch_all(
-            "SELECT * FROM emails WHERE lead_id = $1 ORDER BY created_at DESC",
+            "SELECT * FROM emails WHERE lead_id = $1 ORDER BY sequence_step ASC, created_at ASC",
             lead_id
         )
+
+        # Follow-up sequence state (None if the lead was never enrolled).
+        sequence = await followup_sequences.sequence_for_lead(lead_id)
 
         return {
             "lead": serialize_row(lead),
             "analysis": serialize_row(analysis),
             "emails": serialize_rows(emails),
+            "sequence": serialize_row(sequence) if sequence else None,
         }
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch lead: {str(e)}")
+
+
+# ==============================================
+# FOLLOW-UP SEQUENCES
+# ==============================================
+
+@app.post("/api/sequences/{lead_id}/stop")
+async def stop_followup_sequence(lead_id: int):
+    """Manually halt a lead's follow-up sequence (e.g. you replied by hand)."""
+    try:
+        stopped = await followup_sequences.stop_sequence(lead_id, reason="manual")
+        return {"stopped": stopped}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Failed to stop sequence: {e}")
+
+
+@app.get("/api/sequences/stats")
+async def followup_sequence_stats():
+    """Aggregate sequence health for the dashboard.
+
+    active    — sequences still sending follow-ups
+    replied   — sequences that ended because the lead replied (the win)
+    completed — ran every touch, no reply
+    stopped   — bounced / manually halted
+    due_soon  — active sequences whose next touch is within 24h
+    """
+    try:
+        rows = await fetch_all(
+            "SELECT status, COUNT(*)::int AS n FROM email_sequences GROUP BY status"
+        )
+        by_status = {r["status"]: r["n"] for r in rows}
+        due = await fetch_one(
+            """
+            SELECT COUNT(*)::int AS n FROM email_sequences
+            WHERE status='active' AND next_run_at IS NOT NULL
+              AND next_run_at <= NOW() + INTERVAL '1 day'
+            """
+        )
+        return {
+            "active": by_status.get("active", 0),
+            "replied": by_status.get("replied", 0),
+            "completed": by_status.get("completed", 0),
+            "stopped": by_status.get("stopped", 0),
+            "due_soon": int(due["n"]) if due else 0,
+        }
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Failed to fetch sequence stats: {e}")
+
+
+@app.post("/api/leads/{lead_id}/refresh-signals")
+async def refresh_lead_signals(lead_id: int):
+    """Re-detect intent signals (hiring / tech / funding-news) for one lead.
+
+    On-demand version of the pipeline's Stage 2.6 — lets the user refresh a
+    lead whose signal is stale (e.g. they just started hiring) without
+    re-running the whole pipeline. Best-effort; detect_signals never raises.
+    """
+    from workers.signals import detect_signals
+
+    lead = await fetch_one(
+        "SELECT business_name, website FROM leads WHERE id = $1", lead_id
+    )
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    signals = await detect_signals(lead["business_name"], lead.get("website"))
+    await execute(
+        "UPDATE leads SET signals = $2, signal_score = $3 WHERE id = $1",
+        lead_id, signals, int(signals.get("score") or 0),
+    )
+    return {"lead_id": lead_id, "signals": signals, "signal_score": signals.get("score", 0)}
+
+
+@app.post("/api/leads/{lead_id}/refresh-strategy")
+async def refresh_lead_strategy(lead_id: int, deep: bool = False):
+    """Re-decide the outreach strategy (what email this lead needs) on demand.
+
+    Pulls the lead's existing analysis + research bundle + signals and runs
+    the strategist. ``deep=true`` does live web research (Claude Code). On-
+    demand twin of the pipeline's Stage 2.7.
+    """
+    from workers.strategist import decide_strategy
+    from workers.pipeline import _is_software_business_type
+    from workers.analyzer import Analysis
+    from workers.researcher import ResearchBundle
+
+    lead = await fetch_one("SELECT * FROM leads WHERE id = $1", lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    # Reconstruct just enough analysis/bundle context from stored rows.
+    arow = await fetch_one(
+        "SELECT problems, opportunities, analyst_brief, raw_content "
+        "FROM website_analysis WHERE lead_id = $1 ORDER BY analyzed_at DESC LIMIT 1",
+        lead_id,
+    )
+    analysis = None
+    if arow:
+        analysis = Analysis(
+            pages_crawled=[], problems=arow.get("problems") or [],
+            opportunities=arow.get("opportunities") or [],
+            raw_content=arow.get("raw_content") or "",
+            source="ollama",
+            analyst_brief=arow.get("analyst_brief"),
+        )
+    brow = await fetch_one("SELECT bundle FROM research_bundles WHERE lead_id = $1", lead_id)
+    bundle = None
+    if brow and isinstance(brow.get("bundle"), dict):
+        b = brow["bundle"]
+        bundle = ResearchBundle(
+            recent_projects=b.get("recent_projects") or [],
+            tech_mentions=b.get("tech_mentions") or [],
+            values=b.get("values") or [],
+            recent_post_title=b.get("recent_post_title"),
+            team_size_signal=b.get("team_size_signal") or "unknown",
+        )
+
+    strategy = await decide_strategy(
+        business_name=lead["business_name"],
+        business_type=lead.get("business_type") or "",
+        city=lead.get("city"), website=lead.get("website"),
+        analysis=analysis, bundle=bundle, signals=lead.get("signals") or {},
+        is_software_lead=bool(lead.get("is_software_lead"))
+        or _is_software_business_type(lead.get("business_type") or ""),
+        deep_web=bool(deep),
+    )
+    await execute(
+        "UPDATE leads SET outreach_strategy = $2 WHERE id = $1", lead_id, strategy,
+    )
+    return {"lead_id": lead_id, "outreach_strategy": strategy}
 
 
 @app.delete("/api/leads/{lead_id}")
@@ -848,6 +1043,69 @@ async def test_send_email(email_id: int):
     }
 
 
+@app.post("/api/emails/{email_id}/send-reply")
+async def send_reply(email_id: int, body: dict):
+    """Send the operator-approved response to a lead's inbound reply, threaded to the
+    original email (In-Reply-To/References). Body: {"body": "..."} — the edited
+    ``suggested_reply``. Records the sent reply as a threaded row and clears the
+    suggestion so it doesn't re-surface."""
+    import re as _re
+    import config as _config
+
+    text = ((body or {}).get("body") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Reply body is empty.")
+
+    row = await fetch_one(
+        """
+        SELECT e.id, e.subject, e.message_id, e.reply_from, e.lead_id,
+               l.email AS lead_email
+        FROM emails e JOIN leads l ON l.id = e.lead_id
+        WHERE e.id = $1
+        """,
+        email_id,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Email not found")
+    if not sender_worker.is_configured():
+        raise HTTPException(status_code=400, detail="SMTP credentials not configured.")
+
+    # Reply to whoever actually replied; fall back to the lead's stored address.
+    m = _re.search(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", row.get("reply_from") or "")
+    to_addr = (m.group(0) if m else "") or (row.get("lead_email") or "")
+    if not to_addr or "@" not in to_addr:
+        raise HTTPException(status_code=400, detail="No recipient address for this reply.")
+
+    subj = (row.get("subject") or "").strip()
+    if not _re.match(r"(?i)^\s*re\s*:", subj):
+        subj = f"Re: {subj}" if subj else "Re:"
+
+    try:
+        result = await sender_worker.send_email(
+            to=to_addr,
+            subject=subj,
+            body=text,
+            from_name=_config.COMPANY_SENDER_NAME or "Alex",
+            in_reply_to=row.get("message_id"),
+            references=row.get("message_id"),
+            track_open=False,   # a 1:1 conversation reply, not a tracked cold blast
+        )
+    except sender_worker.SenderNotConfigured as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"SMTP send failed: {e}")
+
+    await execute(
+        """
+        INSERT INTO emails (lead_id, subject, body, status, message_id, sent_at, parent_email_id)
+        VALUES ($1, $2, $3, 'sent', $4, NOW(), $5)
+        """,
+        row["lead_id"], subj, text, result.message_id, email_id,
+    )
+    await execute("UPDATE emails SET suggested_reply = NULL WHERE id = $1", email_id)
+    return {"ok": True, "to": to_addr, "message_id": result.message_id}
+
+
 @app.post("/api/pipeline/{run_id}/approve-send")
 async def approve_bulk_send(run_id: int):
     """
@@ -938,11 +1196,173 @@ async def tracking_pixel(pixel_id: str):
     )
 
 
+# ==============================================
+# ONE-CLICK UNSUBSCRIBE  (RFC 8058)
+# ==============================================
+# Served at /u?t=<token>. The token is a signed+encrypted copy of the
+# recipient address (security.make_unsub_token), so we recover the email
+# with no DB lookup and can't be enumerated. Mailbox providers POST here
+# for true one-click; a human clicking the link issues a GET. Both add the
+# address to suppressed_recipients (the senders already skip that list) and
+# stop any active follow-up sequence for that contact.
+
+async def _suppress_email(addr: str) -> None:
+    norm = (addr or "").strip().lower()
+    if not norm:
+        return
+    await execute(
+        """
+        INSERT INTO suppressed_recipients (email, reason)
+        VALUES ($1, 'opt_out')
+        ON CONFLICT (email) DO NOTHING
+        """,
+        norm,
+    )
+    # Stop nudging anyone who opted out.
+    await execute(
+        """
+        UPDATE email_sequences
+           SET status = 'stopped', stop_reason = 'unsubscribed', updated_at = NOW()
+         WHERE status = 'active'
+           AND lead_id IN (SELECT id FROM leads WHERE lower(email) = $1)
+        """,
+        norm,
+    )
+
+
+@app.api_route("/u", methods=["GET", "POST"])
+async def unsubscribe(t: str = ""):
+    """Honor an unsubscribe (one-click POST or human GET)."""
+    from security import read_unsub_token
+
+    email = read_unsub_token(t)
+    if email:
+        try:
+            await _suppress_email(email)
+        except Exception:  # noqa: BLE001 — never 500 a provider's one-click POST
+            pass
+
+    page = (
+        "<!doctype html><meta charset='utf-8'>"
+        "<title>Unsubscribed</title>"
+        "<div style=\"font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;"
+        "max-width:480px;margin:14vh auto;padding:0 24px;color:#222;text-align:center\">"
+        "<h2 style='margin:0 0 8px'>You're unsubscribed</h2>"
+        "<p style='color:#666;margin:0'>You won't get any more emails from us. "
+        "Sorry for the interruption.</p></div>"
+    )
+    return Response(content=page, media_type="text/html")
+
+
 @app.post("/api/emails/scan-replies")
 async def scan_replies_now():
     """Manually trigger the IMAP reply scan (normally runs every 60s)."""
     n = await reply_tracker.scan_once()
     return {"marked_replied": n}
+
+
+# =============================================================================
+# BULK SEND BY STATUS  +  TRACKING DIAGNOSTIC
+# =============================================================================
+# Powers the "Send Mail" button on the Leads dashboard. Unlike the existing
+# /api/pipeline/{run_id}/approve-send (keyed by pipeline_run_id), this set of
+# endpoints lets the user fire bulk sends against any subset of the leads
+# table — picked by the same filters as the dashboard.
+
+class BulkSendFilter(BaseModel):
+    status: Optional[str] = None
+    country: Optional[str] = None
+    business_type: Optional[str] = None
+    search: Optional[str] = None
+
+
+class BulkSendStartBody(BaseModel):
+    filter: BulkSendFilter = Field(default_factory=BulkSendFilter)
+    rate_per_min: int = 30
+    daily_cap: Optional[int] = None
+    track_open: bool = True
+    track_reply: bool = True
+    from_name: Optional[str] = None  # None -> config.COMPANY_SENDER_NAME (matches the signature)
+
+
+@app.post("/api/bulk-send/preview")
+async def bulk_send_preview(body: BulkSendFilter):
+    """Audience breakdown for the Bulk Send modal."""
+    return await bulk_status_sender.build_audience_preview(
+        status=body.status,
+        country=body.country,
+        business_type=body.business_type,
+        search=body.search,
+    )
+
+
+@app.post("/api/bulk-send/start")
+async def bulk_send_start(body: BulkSendStartBody):
+    """Spawn a status-aware bulk send. Returns the job_id immediately."""
+    if not sender_worker.is_configured():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "SMTP credentials not configured. Set GMAIL_EMAIL and "
+                "GMAIL_APP_PASSWORD in .env to enable bulk send."
+            ),
+        )
+    preview = await bulk_status_sender.build_audience_preview(
+        status=body.filter.status,
+        country=body.filter.country,
+        business_type=body.filter.business_type,
+        search=body.filter.search,
+    )
+    if preview["drafts_ready"] == 0:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Nothing to send. The current filter has no draft emails "
+                "with valid recipient addresses."
+            ),
+        )
+    job = bulk_status_sender.spawn_bulk_status_send(
+        filter_=body.filter.model_dump(),
+        rate_per_min=body.rate_per_min,
+        daily_cap=body.daily_cap,
+        track_open=body.track_open,
+        track_reply=body.track_reply,
+        from_name=body.from_name,
+    )
+    return {"job_id": job.id, "preview": preview}
+
+
+@app.get("/api/bulk-send/{job_id}/progress")
+async def bulk_send_progress(job_id: str, since_seq: int = 0):
+    """Polled by the modal every ~700ms."""
+    job = bulk_status_sender.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or expired")
+    return job.snapshot(since_seq=since_seq)
+
+
+@app.post("/api/bulk-send/{job_id}/cancel")
+async def bulk_send_cancel(job_id: str):
+    """Cooperative cancel — worst case wait = 1 SMTP round-trip."""
+    cancelled = bulk_status_sender.cancel_job(job_id)
+    if not cancelled:
+        raise HTTPException(
+            status_code=404,
+            detail="Job not found or already finished",
+        )
+    return {"status": "cancelling", "job_id": job_id}
+
+
+@app.get("/api/tracking/diagnostic")
+async def get_tracking_diagnostic():
+    """Probe SMTP / pixel / IMAP in parallel."""
+    return await tracking_diagnostic.run_full_diagnostic()
+
+
+@app.post("/api/tracking/repair")
+async def repair_tracking():
+    """Restart the IMAP poller. Idempotent."""
+    return tracking_diagnostic.repair()
 
 
 # ==============================================
@@ -1342,8 +1762,9 @@ async def update_setting(key: str, body: dict):
 # =============================================================================
 
 VALID_AI_TASKS = {
-    "analyzer", "researcher", "email_writer",
+    "analyzer", "researcher", "email_writer", "outreach_strategist",
     "quirlbot_humanizer", "quirlbot_research", "reply_classifier",
+    "autopp_writer", "sheet_mapper",
 }
 
 
@@ -1377,10 +1798,13 @@ async def update_ai_task_config(task_name: str, body: dict = Body(...)):
     if not patch:
         raise HTTPException(status_code=400, detail="no valid fields to update")
 
-    if "provider" in patch and patch["provider"] not in ("ollama", "claude"):
+    if "provider" in patch and patch["provider"] not in ("ollama", "claude", "gemini", "claude_code"):
         raise HTTPException(
             status_code=400,
-            detail=f"provider must be 'ollama' or 'claude', got {patch['provider']!r}",
+            detail=(
+                "provider must be 'ollama', 'claude', 'gemini', or 'claude_code', "
+                f"got {patch['provider']!r}"
+            ),
         )
 
     set_clauses = []
@@ -1395,6 +1819,31 @@ async def update_ai_task_config(task_name: str, body: dict = Body(...)):
         f"UPDATE ai_task_config SET {', '.join(set_clauses)} WHERE task_name = ${len(params)}",
         *params,
     )
+
+    # Mirror provider/model into the per-task settings keys that
+    # llm_client._resolve_task_config actually reads — otherwise the picker
+    # updates only the displayed row and routing never changes.
+    async def _upsert_setting(key: str, value):
+        await execute(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) "
+            "ON CONFLICT (key) DO UPDATE SET value = $2",
+            key, value,
+        )
+
+    eff_provider = patch.get("provider")
+    if eff_provider is None:
+        cur = await fetch_one("SELECT provider FROM ai_task_config WHERE task_name = $1", task_name)
+        eff_provider = (cur or {}).get("provider") or "ollama"
+    if "provider" in patch:
+        await _upsert_setting(f"{task_name}_provider", patch["provider"])
+    if "model" in patch:
+        model_key = {
+            "claude": f"{task_name}_claude_model",
+            "gemini": f"{task_name}_gemini_model",
+            "ollama": f"{task_name}_ollama_model",
+            "claude_code": f"{task_name}_claude_code_model",
+        }.get(eff_provider, f"{task_name}_ollama_model")
+        await _upsert_setting(model_key, patch["model"])
 
     # Drop llm_client's 30s cache so the change takes effect immediately.
     try:
@@ -1520,25 +1969,41 @@ async def get_whatsapp_link(lead_id: int):
 # ==============================================
 
 @app.get("/api/mailer/status")
-async def mailer_status():
+async def mailer_status(account_id: int = 0):
     """Check SMTP and IMAP login health concurrently.
 
     The Mailer screen polls this every 60 seconds so the connection
     indicator stays accurate without the user having to refresh.
+    ``account_id`` 0 means the .env Default account.
     """
-    status = await mailer.check_connection()
+    status = await mailer.check_connection(account_id=account_id)
     return status.to_dict()
 
 
 @app.get("/api/mailer/inbox")
-async def mailer_inbox(limit: int = 50):
-    """List unread messages from the user's INBOX, newest-first.
+async def mailer_inbox(limit: int = 50, account_id: int = 0):
+    """List unread messages from the selected account's INBOX, newest-first.
 
     Returns at most ``limit`` messages (capped at 200 internally to
     protect the IMAP server from us). Messages are NOT marked as read
     by this call — users have to explicitly open one for that.
     """
-    messages = await mailer.list_unread(limit=limit)
+    messages = await mailer.list_unread(limit=limit, account_id=account_id)
+    return {
+        "count": len(messages),
+        "messages": [m.to_dict() for m in messages],
+    }
+
+
+@app.get("/api/mailer/sent")
+async def mailer_sent(limit: int = 50, account_id: int = 0):
+    """List recently sent messages from the selected account's Sent folder.
+
+    Reads the real mailbox Sent folder over IMAP (like Gmail's Sent view),
+    newest-first. The folder is located via the IMAP special-use flag with
+    fallbacks to common names, so it works across providers.
+    """
+    messages = await mailer.list_sent(limit=limit, account_id=account_id)
     return {
         "count": len(messages),
         "messages": [m.to_dict() for m in messages],
@@ -1546,11 +2011,13 @@ async def mailer_inbox(limit: int = 50):
 
 
 @app.get("/api/mailer/inbox/{uid}")
-async def mailer_message(uid: str):
-    """Fetch the full body of one inbox message by UID."""
+async def mailer_message(uid: str, account_id: int = 0, folder: str = "inbox"):
+    """Fetch the full body of one message by UID from "inbox" or "sent"."""
     if not uid or not uid.isdigit():
         raise HTTPException(status_code=400, detail="UID must be a digit string.")
-    msg = await mailer.get_message(uid)
+    if folder not in ("inbox", "sent"):
+        raise HTTPException(status_code=400, detail="folder must be 'inbox' or 'sent'.")
+    msg = await mailer.get_message(uid, account_id=account_id, folder=folder)
     if not msg:
         raise HTTPException(
             status_code=404,
@@ -1567,6 +2034,7 @@ async def mailer_send(
     from_name: str | None = Form(None),
     use_signature: bool = Form(True),
     signature_override: str | None = Form(None),
+    account_id: int = Form(0),
     files: list[UploadFile] = File(default=[]),
 ):
     """Send a one-off email with optional attachments.
@@ -1619,6 +2087,7 @@ async def mailer_send(
         attachments=attachments,
         signature=(signature_override or None),
         use_signature=use_signature,
+        account_id=account_id,
     )
     return {
         "ok": result.ok,
@@ -1657,6 +2126,314 @@ async def mailer_set_signature(payload: SignatureUpdate):
     # Read back so the UI gets exactly what was persisted (with default
     # fallback applied if they cleared it).
     return {"signature": await mailer.get_signature()}
+
+
+# --------------------------------------------------------------------------- #
+# Signature templates (named signatures + per-account default)
+# --------------------------------------------------------------------------- #
+class SignatureTemplateBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    body: str = Field("", max_length=4000)
+
+
+class AccountSignatureBody(BaseModel):
+    # 0 means "use the Default/global signature".
+    signature_id: int = Field(..., ge=0)
+
+
+@app.get("/api/mailer/signatures")
+async def mailer_list_signatures():
+    """All signature templates, the per-account default map, and the Default
+    (global) signature text the id-0 option resolves to."""
+    return {
+        "templates": await signatures.list_templates(),
+        "account_defaults": await signatures.get_account_defaults(),
+        "default_signature": await mailer.get_signature(),
+    }
+
+
+@app.post("/api/mailer/signatures")
+async def mailer_create_signature(payload: SignatureTemplateBody):
+    try:
+        return {"template": await signatures.create_template(payload.name, payload.body)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/api/mailer/signatures/{template_id}")
+async def mailer_update_signature(template_id: int, payload: SignatureTemplateBody):
+    try:
+        row = await signatures.update_template(template_id, payload.name, payload.body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Template {template_id} not found.")
+    return {"template": row}
+
+
+@app.delete("/api/mailer/signatures/{template_id}")
+async def mailer_delete_signature(template_id: int):
+    deleted = await signatures.delete_template(template_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Template {template_id} not found.")
+    return {"ok": True}
+
+
+@app.put("/api/mailer/accounts/{account_id}/signature")
+async def mailer_set_account_signature(account_id: int, payload: AccountSignatureBody):
+    """Set the default signature for an account (0 = Default/global)."""
+    mapping = await signatures.set_account_default(account_id, payload.signature_id)
+    return {"account_defaults": mapping}
+
+
+# --------------------------------------------------------------------------- #
+# Mailer — multiple sending/reading accounts
+# --------------------------------------------------------------------------- #
+class EmailAccountCreate(BaseModel):
+    """Body for POST /api/mailer/accounts.
+
+    Only ``email`` and ``password`` are required — SMTP/IMAP host+port are
+    auto-detected from the email's provider when omitted. The Advanced
+    fields let custom domains override the guess.
+    """
+    email: str = Field(..., min_length=3, max_length=320)
+    password: str = Field(..., min_length=1, max_length=512)
+    label: str | None = Field(None, max_length=120)
+    smtp_host: str | None = Field(None, max_length=255)
+    smtp_port: int | None = Field(None, ge=1, le=65535)
+    imap_host: str | None = Field(None, max_length=255)
+    imap_port: int | None = Field(None, ge=1, le=65535)
+    use_ssl: bool | None = None
+
+
+class ActiveAccountBody(BaseModel):
+    account_id: int = Field(..., ge=0)
+
+
+@app.get("/api/mailer/accounts")
+async def mailer_list_accounts():
+    """List selectable accounts (the .env Default + user-added) and which is active.
+
+    Never returns passwords.
+    """
+    return await email_accounts.list_accounts_for_ui()
+
+
+@app.post("/api/mailer/accounts/test")
+async def mailer_test_account(payload: EmailAccountCreate):
+    """Verify SMTP+IMAP login for the given credentials WITHOUT saving.
+
+    Lets the UI confirm a new mailbox actually connects before committing it.
+    Returns the same shape as /api/mailer/status (smtp_ok, imap_ok, errors…).
+    """
+    try:
+        return await email_accounts.verify_account_input(
+            email=payload.email,
+            password=payload.password,
+            label=payload.label,
+            smtp_host=payload.smtp_host,
+            smtp_port=payload.smtp_port,
+            imap_host=payload.imap_host,
+            imap_port=payload.imap_port,
+            use_ssl=payload.use_ssl,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/mailer/accounts")
+async def mailer_add_account(payload: EmailAccountCreate):
+    """Add a new account (auto-detecting mail servers) and return it (no password)."""
+    try:
+        row = await email_accounts.create_account(
+            email=payload.email,
+            password=payload.password,
+            label=payload.label,
+            smtp_host=payload.smtp_host,
+            smtp_port=payload.smtp_port,
+            imap_host=payload.imap_host,
+            imap_port=payload.imap_port,
+            use_ssl=payload.use_ssl,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"account": row}
+
+
+@app.delete("/api/mailer/accounts/{account_id}")
+async def mailer_delete_account(account_id: int):
+    """Delete a user-added account (the Default account can't be deleted)."""
+    try:
+        deleted = await email_accounts.delete_account(account_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Account {account_id} not found.")
+    return {"ok": True}
+
+
+@app.post("/api/mailer/accounts/active")
+async def mailer_set_active_account(payload: ActiveAccountBody):
+    """Remember which account the Mailer picker is set to (persists across restarts)."""
+    await email_accounts.set_active_account_id(payload.account_id)
+    return {"active_id": await email_accounts.get_active_account_id()}
+
+
+# --------------------------------------------------------------------------- #
+# Personal accounts + CV (job-application feature)
+# --------------------------------------------------------------------------- #
+class PersonalToggleBody(BaseModel):
+    is_personal: bool
+
+
+@app.put("/api/mailer/accounts/{account_id}/personal")
+async def mailer_set_account_personal(account_id: int, payload: PersonalToggleBody):
+    """Mark a user-added account as a personal (job-search) account."""
+    try:
+        await email_accounts.set_personal(account_id, payload.is_personal)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True}
+
+
+@app.post("/api/mailer/accounts/{account_id}/cv")
+async def mailer_upload_cv(account_id: int, file: UploadFile = File(...)):
+    """Upload a CV (PDF/DOCX/TXT) for a personal account. Extracts text and
+    stores the original bytes so it can be attached to applications."""
+    if not account_id:
+        raise HTTPException(status_code=400, detail="The Default account can't hold a CV.")
+    blob = await file.read()
+    if len(blob) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="CV exceeds 10MB.")
+    text = freezoner_worker.parse_cv_bytes(blob, file.filename or "")
+    if not text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Couldn't read any text from that file. Use a PDF, DOCX, or TXT.",
+        )
+    await email_accounts.store_cv(account_id, file.filename or "cv", text, blob)
+    return {"ok": True, "cv_filename": file.filename, "cv_chars": len(text)}
+
+
+# --------------------------------------------------------------------------- #
+# Job applications — AI cover letter + CV for software/app-dev leads
+# --------------------------------------------------------------------------- #
+class CoverLetterGenBody(BaseModel):
+    account_id: int = Field(..., ge=1)  # must be a personal (DB) account
+
+
+class SendApplicationBody(BaseModel):
+    account_id: int = Field(..., ge=1)
+    subject: str = Field(..., min_length=1, max_length=500)
+    body: str = Field(..., min_length=1)
+
+
+class BulkApplyStartBody(BaseModel):
+    account_id: int = Field(..., ge=1)
+    rate_per_min: int = Field(20, ge=1, le=120)
+
+
+async def _require_software_lead(lead_id: int) -> dict:
+    lead = await fetch_one("SELECT * FROM leads WHERE id = $1", lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    if not lead.get("is_software_lead"):
+        raise HTTPException(
+            status_code=400,
+            detail="Job applications are only for Software / App-Dev leads.",
+        )
+    return lead
+
+
+@app.post("/api/leads/{lead_id}/cover-letter")
+async def generate_cover_letter(lead_id: int, payload: CoverLetterGenBody):
+    """Generate a tailored cover letter for a software lead (preview, not sent)."""
+    lead = await _require_software_lead(lead_id)
+    cv = await email_accounts.get_cv(payload.account_id)
+    if not await email_accounts.is_personal_with_cv(payload.account_id) or not cv:
+        raise HTTPException(
+            status_code=400,
+            detail="Pick a personal account that has a CV uploaded.",
+        )
+    analysis = await cover_letter._latest_analysis(lead_id)
+    letter = await cover_letter.draft_cover_letter(lead, analysis, cv["text"])
+    return letter
+
+
+@app.post("/api/leads/{lead_id}/send-application")
+async def send_lead_application(lead_id: int, payload: SendApplicationBody):
+    """Send the cover letter + CV to a software lead from a personal account."""
+    lead = await _require_software_lead(lead_id)
+    if not (lead.get("email") or "").strip():
+        raise HTTPException(status_code=400, detail="This lead has no email address.")
+    cv = await email_accounts.get_cv(payload.account_id)
+    if not await email_accounts.is_personal_with_cv(payload.account_id) or not cv:
+        raise HTTPException(
+            status_code=400,
+            detail="Pick a personal account that has a CV uploaded.",
+        )
+    signature = await signatures.resolve_for_account(payload.account_id)
+    result = await cover_letter.send_application(
+        lead=lead, account_id=payload.account_id,
+        subject=payload.subject.strip(), body=payload.body,
+        cv=cv, signature=signature,
+    )
+    return {
+        "ok": result.ok,
+        "error": result.error,
+        "message_id": result.message_id,
+        "attached_count": result.attached_count,
+    }
+
+
+class TestApplicationBody(BaseModel):
+    account_id: int = Field(..., ge=1)
+    to_email: str | None = Field(None, max_length=320)
+
+
+@app.post("/api/applications/test")
+async def applications_test(payload: TestApplicationBody):
+    """Generate + send a sample cover letter (CV attached) to the user's own
+    inbox so they can see how the writer reads. Returns the generated text too."""
+    try:
+        return await cover_letter.send_test_application(
+            payload.account_id, payload.to_email
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/applications/preview")
+async def applications_preview():
+    """How many software leads are eligible for a bulk apply (have an email,
+    not already applied)."""
+    return {"eligible": await cover_letter.count_eligible()}
+
+
+@app.post("/api/applications/bulk/start")
+async def applications_bulk_start(payload: BulkApplyStartBody):
+    if not await email_accounts.is_personal_with_cv(payload.account_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Pick a personal account that has a CV uploaded.",
+        )
+    job = cover_letter.spawn_bulk_apply(payload.account_id, payload.rate_per_min)
+    return {"job_id": job.id, "job": job.to_dict()}
+
+
+@app.get("/api/applications/bulk/{job_id}")
+async def applications_bulk_progress(job_id: str, since_seq: int = 0):
+    job = cover_letter.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job.to_dict(since_seq=since_seq)
+
+
+@app.post("/api/applications/bulk/{job_id}/cancel")
+async def applications_bulk_cancel(job_id: str):
+    ok = cover_letter.cancel_job(job_id)
+    return {"ok": ok}
+
 
 @app.get("/api/ai-usage")
 async def ai_usage_summary():
@@ -1827,6 +2604,458 @@ async def ai_usage_reset():
 # ==============================================
 # This block runs when you execute: python main.py
 # In production, Electron spawns: uvicorn main:app --host 127.0.0.1 --port 8000
+
+# =============================================================================
+# FREEZONER — Upwork job analyzer + proposal writer
+# =============================================================================
+
+class FreeZonerProfileBody(BaseModel):
+    name: str
+    upwork_url: Optional[str] = None
+    notes: Optional[str] = None
+    proof_bank: Optional[str] = None   # structured shipped-work list with metrics
+    is_default: Optional[bool] = False
+
+
+class FreeZonerProposalBody(BaseModel):
+    profile_id: int
+    parsed_job: dict
+    fit_reasons: list[str] = []
+    # Strategy + phrases the analysis already worked out, so the proposal writer
+    # leads with the right proof and mirrors the client's own words. Optional, the
+    # writer falls back to deriving them itself when absent.
+    strategy: Optional[dict] = None
+    mirror_phrases: list[str] = []
+    # The analysis's bid_recommendation, so the writer can name the suggested number.
+    bid_recommendation: Optional[dict] = None
+    tone: str = "warm-direct"          # warm-direct | casual | confident-pro
+    length: str = "auto"               # auto (by job category) | short | medium | long
+    save_analysis_id: Optional[int] = None
+
+
+def _serialize_profile(row: dict) -> dict:
+    if not row:
+        return None
+    extract_ok = bool(row.get("cv_extract_ok"))
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "upwork_url": row.get("upwork_url"),
+        "cv_filename": row.get("cv_filename"),
+        # has_cv means "usable CV" — a file we read successfully. A file we
+        # couldn't read has cv_filename set but cv_extract_ok false.
+        "has_cv": bool(row.get("cv_text")) and extract_ok,
+        "cv_extract_ok": extract_ok,
+        "cv_chars": len(row.get("cv_text") or ""),
+        "cv_uploaded_at": row.get("cv_uploaded_at").isoformat() if row.get("cv_uploaded_at") else None,
+        "notes": row.get("notes"),
+        "proof_bank": row.get("proof_bank") or "",
+        "has_proof_bank": bool((row.get("proof_bank") or "").strip()),
+        "is_default": bool(row.get("is_default")),
+        "created_at": row.get("created_at").isoformat() if row.get("created_at") else None,
+    }
+
+
+def _effective_cv_text(profile: dict) -> str:
+    """CV text only when extraction succeeded; otherwise '' so the prompt stays on
+    the no-CV (weaker) path exactly as before. This is the single gate that keeps
+    unreadable CVs out of the proposal/analysis prompts."""
+    if profile.get("cv_extract_ok") and (profile.get("cv_text") or "").strip():
+        return profile["cv_text"]
+    return ""
+
+
+@app.get("/api/freezoner/profiles")
+async def freezoner_list_profiles():
+    rows = await fetch_all(
+        """
+        SELECT id, name, upwork_url, cv_filename, cv_text, cv_extract_ok,
+               cv_uploaded_at, notes, proof_bank, is_default, created_at, updated_at
+        FROM freezoner_profiles
+        ORDER BY is_default DESC, created_at DESC
+        """
+    )
+    return {"profiles": [_serialize_profile(dict(r)) for r in rows]}
+
+
+@app.post("/api/freezoner/profiles")
+async def freezoner_create_profile(body: FreeZonerProfileBody):
+    row = await fetch_one(
+        """
+        INSERT INTO freezoner_profiles (name, upwork_url, notes, proof_bank, is_default)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id, name, upwork_url, cv_filename, cv_text, cv_extract_ok,
+                  cv_uploaded_at, notes, proof_bank, is_default, created_at, updated_at
+        """,
+        body.name.strip(),
+        (body.upwork_url or "").strip() or None,
+        (body.notes or "").strip() or None,
+        (body.proof_bank or "").strip() or None,
+        bool(body.is_default),
+    )
+    if body.is_default:
+        await execute(
+            "UPDATE freezoner_profiles SET is_default=false WHERE id <> $1",
+            row["id"],
+        )
+    return _serialize_profile(dict(row))
+
+
+@app.put("/api/freezoner/profiles/{profile_id}")
+async def freezoner_update_profile(profile_id: int, body: FreeZonerProfileBody):
+    row = await fetch_one(
+        """
+        UPDATE freezoner_profiles
+        SET name=$2, upwork_url=$3, notes=$4, proof_bank=$5, is_default=$6,
+            updated_at=NOW()
+        WHERE id=$1
+        RETURNING id, name, upwork_url, cv_filename, cv_text, cv_extract_ok,
+                  cv_uploaded_at, notes, proof_bank, is_default, created_at, updated_at
+        """,
+        profile_id,
+        body.name.strip(),
+        (body.upwork_url or "").strip() or None,
+        (body.notes or "").strip() or None,
+        (body.proof_bank or "").strip() or None,
+        bool(body.is_default),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    if body.is_default:
+        await execute(
+            "UPDATE freezoner_profiles SET is_default=false WHERE id <> $1",
+            profile_id,
+        )
+    return _serialize_profile(dict(row))
+
+
+@app.delete("/api/freezoner/profiles/{profile_id}")
+async def freezoner_delete_profile(profile_id: int):
+    result = await execute(
+        "DELETE FROM freezoner_profiles WHERE id=$1", profile_id,
+    )
+    if result == "DELETE 0":
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return {"status": "deleted", "id": profile_id}
+
+
+@app.post("/api/freezoner/profiles/{profile_id}/cv")
+async def freezoner_upload_cv(profile_id: int, file: UploadFile = File(...)):
+    """Upload a CV (.pdf/.docx/.txt and friends). Extracts text (layout-aware PDF,
+    OCR fallback for scans), stores the original file + extracted text, and
+    records whether extraction succeeded. Returns 200 with the profile either way:
+    on a bad/garbled file cv_extract_ok is false and ``extract_error`` is set, so
+    the UI can say "couldn't read this CV" instead of pretending it worked."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No file uploaded")
+    blob = await file.read()
+    if not blob:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    if len(blob) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="CV file too large (max 10MB)")
+
+    res = freezoner_worker.extract_cv(blob, file.filename)
+    ok = bool(res.get("ok"))
+    cv_text = res.get("text") or ""
+    # Keep the original file (best-effort) even when extraction is weak, so it can
+    # be re-read later; the DB text is the source of truth for prompts.
+    freezoner_worker.save_cv_file(profile_id, blob, file.filename)
+
+    row = await fetch_one(
+        """
+        UPDATE freezoner_profiles
+        SET cv_filename=$2, cv_text=$3, cv_extract_ok=$4, cv_uploaded_at=NOW(),
+            updated_at=NOW()
+        WHERE id=$1
+        RETURNING id, name, upwork_url, cv_filename, cv_text, cv_extract_ok,
+                  cv_uploaded_at, notes, proof_bank, is_default, created_at, updated_at
+        """,
+        profile_id, file.filename, cv_text, ok,
+    )
+    if not row:
+        freezoner_worker.delete_cv_file(profile_id)  # nothing persisted
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    out = _serialize_profile(dict(row))
+    if not ok:
+        out["extract_error"] = (
+            "Couldn't read this CV. Try a different file — a text-based PDF "
+            "(not a scan), a .docx, or a .txt."
+        )
+    return out
+
+
+@app.delete("/api/freezoner/profiles/{profile_id}/cv")
+async def freezoner_delete_cv(profile_id: int):
+    """Remove the CV from a profile (clears the stored text + original file)."""
+    row = await fetch_one(
+        """
+        UPDATE freezoner_profiles
+        SET cv_filename=NULL, cv_text=NULL, cv_extract_ok=NULL, cv_uploaded_at=NULL,
+            updated_at=NOW()
+        WHERE id=$1
+        RETURNING id, name, upwork_url, cv_filename, cv_text, cv_extract_ok,
+                  cv_uploaded_at, notes, proof_bank, is_default, created_at, updated_at
+        """,
+        profile_id,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    freezoner_worker.delete_cv_file(profile_id)
+    return _serialize_profile(dict(row))
+
+
+@app.post("/api/freezoner/analyze")
+async def freezoner_analyze(
+    profile_id: int = Form(...),
+    images: list[UploadFile] = File(...),
+):
+    # One job can span several screenshots (the post + its application form with
+    # all the screening questions). Read them all, guarding size and count.
+    img_list: list[bytes] = []
+    for up in images:
+        if not up or not up.filename:
+            continue
+        b = await up.read()
+        if len(b) > 8 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Each image must be under 8MB.")
+        img_list.append(b)
+    if not img_list:
+        raise HTTPException(status_code=400, detail="No image uploaded")
+    if len(img_list) > 8:
+        raise HTTPException(status_code=413, detail="Too many images (max 8).")
+    profile_row = await fetch_one(
+        "SELECT * FROM freezoner_profiles WHERE id=$1", profile_id,
+    )
+    if not profile_row:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    profile = dict(profile_row)
+    result = await freezoner_worker.analyze_screenshot(
+        images=img_list,
+        profile=profile,
+        cv_text=_effective_cv_text(profile),
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail=result.get("error") or "Analysis failed")
+    # Pull the predicted win % (e.g. "60%") out as a number so we can later compare
+    # it to the real reply rate and calibrate.
+    win_pct = None
+    try:
+        m = re.search(r"\d{1,3}", str(result.get("win_probability", "")))
+        if m:
+            win_pct = max(0, min(100, int(m.group())))
+    except Exception:  # noqa: BLE001
+        win_pct = None
+    saved = await fetch_one(
+        """
+        INSERT INTO freezoner_analyses
+            (profile_id, match_score, verdict, analysis, model_used, predicted_win_prob)
+        VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+        RETURNING id, created_at
+        """,
+        profile_id,
+        int(result.get("match_score", 0)),
+        result.get("verdict", "weak"),
+        json.dumps(result),
+        result.get("model_used") or freezoner_worker.DEFAULT_VISION_MODEL,
+        win_pct,
+    )
+    result["analysis_id"] = saved["id"]
+    return result
+
+
+@app.post("/api/freezoner/proposal")
+async def freezoner_proposal(body: FreeZonerProposalBody):
+    profile_row = await fetch_one(
+        "SELECT * FROM freezoner_profiles WHERE id=$1", body.profile_id,
+    )
+    if not profile_row:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    profile = dict(profile_row)
+    out = await freezoner_worker.generate_proposal(
+        profile=profile,
+        cv_text=_effective_cv_text(profile),
+        parsed_job=body.parsed_job or {},
+        fit_reasons=body.fit_reasons or [],
+        strategy=body.strategy or {},
+        mirror_phrases=body.mirror_phrases or [],
+        bid_recommendation=body.bid_recommendation or {},
+        tone=body.tone,
+        length=body.length,
+    )
+    if not out.get("ok"):
+        raise HTTPException(status_code=502, detail=out.get("error") or "Proposal failed")
+    if body.save_analysis_id:
+        try:
+            await execute(
+                "UPDATE freezoner_analyses SET proposal=$2 WHERE id=$1",
+                int(body.save_analysis_id), out["proposal"],
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+class FreeZonerMilestonesBody(BaseModel):
+    profile_id: int
+    parsed_job: dict
+    fit_reasons: list[str] = []
+    proposal: Optional[str] = ""
+    save_analysis_id: Optional[int] = None
+
+
+@app.post("/api/freezoner/milestones")
+async def freezoner_milestones(body: FreeZonerMilestonesBody):
+    profile_row = await fetch_one(
+        "SELECT * FROM freezoner_profiles WHERE id=$1", body.profile_id,
+    )
+    if not profile_row:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    profile = dict(profile_row)
+    out = await freezoner_worker.generate_milestones(
+        profile=profile,
+        cv_text=_effective_cv_text(profile),
+        parsed_job=body.parsed_job or {},
+        fit_reasons=body.fit_reasons or [],
+        proposal=body.proposal or "",
+    )
+    if not out.get("ok"):
+        raise HTTPException(status_code=502, detail=out.get("error") or "Milestone planning failed")
+    if body.save_analysis_id:
+        try:
+            await execute(
+                "UPDATE freezoner_analyses SET milestones=$2::jsonb WHERE id=$1",
+                int(body.save_analysis_id), json.dumps(out),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+class FreeZonerOutcomeBody(BaseModel):
+    applied: Optional[bool] = None
+    got_reply: Optional[bool] = None
+    got_interview: Optional[bool] = None
+    got_hire: Optional[bool] = None
+
+
+@app.patch("/api/freezoner/analyses/{analysis_id}/outcome")
+async def freezoner_set_outcome(analysis_id: int, body: FreeZonerOutcomeBody):
+    """Mark whether a sent proposal got a reply / interview / hire. Only the fields
+    provided are updated, so the UI can toggle one at a time. A hire implies a reply
+    and an interview; an interview implies a reply, so we coalesce upward to keep the
+    funnel consistent for later win-rate analysis."""
+    fields: dict[str, bool] = {}
+    for k in ("applied", "got_reply", "got_interview", "got_hire"):
+        v = getattr(body, k)
+        if v is not None:
+            fields[k] = bool(v)
+    if not fields:
+        raise HTTPException(status_code=400, detail="No outcome fields provided")
+    # Funnel coalescing: a later stage being true implies the earlier ones.
+    if fields.get("got_hire"):
+        fields.update({"got_interview": True, "got_reply": True, "applied": True})
+    elif fields.get("got_interview"):
+        fields.update({"got_reply": True, "applied": True})
+    elif fields.get("got_reply"):
+        fields["applied"] = True
+
+    cols = list(fields.keys())
+    set_sql = ", ".join(f"{c} = ${i + 2}" for i, c in enumerate(cols))
+    row = await fetch_one(
+        f"""
+        UPDATE freezoner_analyses
+        SET {set_sql}, outcome_updated_at = NOW()
+        WHERE id = $1
+        RETURNING id, applied, got_reply, got_interview, got_hire, outcome_updated_at
+        """,
+        analysis_id, *[fields[c] for c in cols],
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    return dict(row)
+
+
+@app.get("/api/freezoner/history")
+async def freezoner_history(profile_id: Optional[int] = None, limit: int = 30):
+    limit = max(1, min(int(limit), 100))
+    if profile_id:
+        rows = await fetch_all(
+            """
+            SELECT a.id, a.profile_id, a.match_score, a.verdict,
+                   a.analysis, a.proposal, a.model_used, a.created_at,
+                   p.name AS profile_name
+            FROM freezoner_analyses a
+            LEFT JOIN freezoner_profiles p ON p.id = a.profile_id
+            WHERE a.profile_id = $1
+            ORDER BY a.created_at DESC
+            LIMIT $2
+            """,
+            profile_id, limit,
+        )
+    else:
+        rows = await fetch_all(
+            """
+            SELECT a.id, a.profile_id, a.match_score, a.verdict,
+                   a.analysis, a.proposal, a.model_used, a.created_at,
+                   p.name AS profile_name
+            FROM freezoner_analyses a
+            LEFT JOIN freezoner_profiles p ON p.id = a.profile_id
+            ORDER BY a.created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+    return {"history": serialize_rows(rows)}
+
+
+@app.get("/api/freezoner/diagnose")
+async def freezoner_diagnose():
+    """End-to-end Claude reachability check for the FreeZoner debug
+    button. Returns a list of named checks with pass/fail + message
+    so the UI can show exactly which step is broken."""
+    return await freezoner_worker.diagnose()
+
+
+class FreeZonerEngineBody(BaseModel):
+    engine: str  # "api" | "claude_code"
+
+
+@app.get("/api/freezoner/engine")
+async def freezoner_get_engine():
+    """Which engine FreeZoner uses + whether each option is usable, so the
+    Settings toggle can show availability."""
+    from workers import freezoner_cc
+    engine = await freezoner_worker.get_engine()
+    try:
+        api_key_set = await claude_client.has_api_key()
+    except Exception:  # noqa: BLE001
+        api_key_set = False
+    return {
+        "engine": engine,
+        "claude_code_available": freezoner_cc.is_available(),
+        "api_key_set": bool(api_key_set),
+        "options": list(freezoner_worker.VALID_ENGINES),
+    }
+
+
+@app.put("/api/freezoner/engine")
+async def freezoner_set_engine(body: FreeZonerEngineBody):
+    engine = (body.engine or "").strip()
+    if engine not in freezoner_worker.VALID_ENGINES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"engine must be one of {list(freezoner_worker.VALID_ENGINES)}",
+        )
+    await execute(
+        """
+        INSERT INTO settings (key, value) VALUES ('freezoner_engine', $1)
+        ON CONFLICT (key) DO UPDATE SET value = $1
+        """,
+        engine,
+    )
+    return await freezoner_get_engine()
+
 
 if __name__ == "__main__":
     import uvicorn
