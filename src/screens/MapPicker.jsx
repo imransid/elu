@@ -35,6 +35,31 @@ const BUSINESS_TYPES = [
 
 const DEFAULT_BUSINESS_TYPE = 'design agency';
 
+// Special vertical with a display label that differs from the value we send
+// to the backend. The value ("software company") is what gets saved on every
+// lead's business_type AND drives both scrapers: it's the Overpass tag-filter
+// key in workers/scraper.py and the Google Maps free-text query
+// ("software company in <location>"), which surfaces mobile- and web-app
+// development houses.
+const SOFTWARE_TYPE = {
+  label: 'Software / App-Dev Companies',
+  value: 'software company',
+};
+
+// High-value B2B software niches. Like SOFTWARE_TYPE, the value is the
+// free-text Google Maps query ("fintech company in <location>") AND the
+// Overpass tag-filter key in workers/scraper.py, and it's saved verbatim on
+// each lead's business_type.
+const NICHES = [
+  { label: 'AI Agents / RAG', value: 'ai company' },
+  { label: 'Generative AI', value: 'generative ai company' },
+  { label: 'Robotics', value: 'robotics company' },
+  { label: 'Defense', value: 'defense company' },
+  { label: 'Fintech / Payments', value: 'fintech company' },
+  { label: 'Proptech / Real-Estate Marketplaces', value: 'proptech company' },
+  { label: 'Healthtech', value: 'healthtech company' },
+];
+
 async function geocodeSearch(query, signal) {
   const url =
     'https://nominatim.openstreetmap.org/search?format=json&limit=6&addressdetails=1&q=' +
@@ -394,11 +419,21 @@ export default function MapPicker() {
               value={businessType}
               onChange={(e) => setBusinessType(e.target.value)}
             >
-              {BUSINESS_TYPES.map((type) => (
-                <option key={type} value={type.toLowerCase()}>
-                  {type}
-                </option>
-              ))}
+              <optgroup label="Tech niches">
+                <option value={SOFTWARE_TYPE.value}>{SOFTWARE_TYPE.label}</option>
+                {NICHES.map((n) => (
+                  <option key={n.value} value={n.value}>
+                    {n.label}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Local businesses">
+                {BUSINESS_TYPES.map((type) => (
+                  <option key={type} value={type.toLowerCase()}>
+                    {type}
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </div>
 
@@ -463,6 +498,10 @@ export default function MapPicker() {
               </li>
               <li>
                 The map is optional — it's only there for visual confirmation.
+              </li>
+              <li>
+                Scraping takes a few minutes: each Google Maps result is
+                opened to collect its website and phone.
               </li>
               <li>~0.2–0.6 sec delay between scrapes (configurable in Settings).</li>
               <li>

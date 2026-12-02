@@ -154,6 +154,30 @@ export default function PipelineLive() {
         </div>
       )}
 
+      {/* Completed runs carry a note here when nothing usable was scraped. */}
+      {run?.status === 'completed' && run.error_message && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '10px',
+          padding: '14px 16px',
+          background: 'rgba(245,158,11,0.08)',
+          border: '1px solid rgba(245,158,11,0.3)',
+          borderRadius: 'var(--radius-lg)',
+          color: 'var(--color-text-primary)',
+        }}>
+          <AlertCircle size={16} style={{ color: '#f59e0b', flexShrink: 0, marginTop: '1px' }} />
+          <div>
+            <div style={{ fontWeight: 600, fontSize: '13px', color: '#f59e0b', marginBottom: '2px' }}>
+              No leads from this run
+            </div>
+            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+              {run.error_message}
+            </div>
+          </div>
+        </div>
+      )}
+
       <div style={{
         display: 'flex',
         gap: '4px',

@@ -25,6 +25,10 @@ const LeadDetail = lazy(() => import("./screens/LeadDetail.jsx"));
 const Settings = lazy(() => import("./screens/Settings.jsx"));
 const Stats = lazy(() => import("./screens/Stats.jsx"));
 const Quirlbot = lazy(() => import("./screens/Quirlbot.jsx"));
+const FreeZoner = lazy(() => import("./screens/FreeZonerHub.jsx"));
+const AutoPP = lazy(() => import("./screens/AutoPP.jsx"));
+const Pronunciation = lazy(() => import("./screens/Pronunciation.jsx"));
+const Fima = lazy(() => import("./screens/Fima.jsx"));
 
 // Simple loading fallback for lazy-loaded screens
 function ScreenLoader() {
@@ -147,6 +151,10 @@ function AppContent() {
                 <Route path="/stats" element={<Stats />} />
                 <Route path="/mailer" element={<Mailer />} />
                 <Route path="/quirlbot" element={<Quirlbot />} />
+                <Route path="/freezoner" element={<FreeZoner />} />
+                <Route path="/autopp" element={<AutoPP />} />
+                <Route path="/pronunciation" element={<Pronunciation />} />
+                <Route path="/fima" element={<Fima />} />
               </Routes>
             </Suspense>
           </AnimatePresence>

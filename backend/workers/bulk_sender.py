@@ -19,8 +19,14 @@ import logging
 import random
 from typing import Optional
 
+import config
 from db.connection import execute, fetch_all, fetch_one
-from workers import registry, sender
+from workers import registry, send_quota, sender, sequences
+
+# The From display-name MUST match the body sign-off / signature, or the email
+# reads as spoofed (From "Alex", signed with the operator's real name) — a classic
+# mass-mail tell that depresses replies. Single source of truth: config.
+_SENDER_NAME = config.COMPANY_SENDER_NAME or "Alex"
 
 log = logging.getLogger("eluinstnt.bulk_sender")
 
@@ -46,13 +52,17 @@ async def _current_status(run_id: int) -> Optional[str]:
 async def _drafts_for_run(run_id: int) -> list[dict]:
     return await fetch_all(
         """
-        SELECT e.id, e.subject, e.body, l.email, l.business_name
+        SELECT e.id, e.subject, e.body, l.id AS lead_id, l.email, l.business_name
         FROM emails e
         JOIN leads l ON l.id = e.lead_id
         WHERE l.pipeline_run_id = $1
           AND e.status = 'draft'
           AND l.email IS NOT NULL
           AND l.email <> ''
+          AND NOT EXISTS (
+              SELECT 1 FROM suppressed_recipients s
+              WHERE s.email = lower(l.email)
+          )
         ORDER BY e.id ASC
         """,
         run_id,
@@ -65,21 +75,6 @@ async def _send_delay_bounds() -> tuple[float, float]:
     min_s = float(mn["value"]) if mn else 60.0
     max_s = float(mx["value"]) if mx else 120.0
     return max(1.0, min_s), max(min_s, max_s)
-
-
-async def _daily_remaining() -> int:
-    row_limit = await fetch_one("SELECT value FROM settings WHERE key='daily_send_limit'")
-    limit = int(row_limit["value"]) if row_limit else 100
-    row_used = await fetch_one(
-        """
-        SELECT COUNT(*)::int AS n
-        FROM emails
-        WHERE status IN ('sent','opened','replied','bounced')
-          AND sent_at::date = CURRENT_DATE
-        """
-    )
-    used = int(row_used["n"]) if row_used else 0
-    return max(0, limit - used)
 
 
 async def run_bulk_send(run_id: int) -> None:
@@ -108,19 +103,26 @@ async def run_bulk_send(run_id: int) -> None:
                 log.info("[bulk %s] cancelled mid-send (%d sent)", run_id, sent_count)
                 return
 
-            remaining = await _daily_remaining()
-            if remaining <= 0:
+            # Reserve a slot BEFORE sending (race-free, shared across all senders);
+            # pause if the day is full.
+            if not await send_quota.reserve_send_slot():
                 log.info("[bulk %s] daily send limit reached — pausing", run_id)
                 await _mark_status(run_id, "paused", finish=False)
                 return
 
+            sent_ok = False
             try:
                 result = await sender.send_email(
                     to=draft["email"],
                     subject=draft["subject"],
                     body=draft["body"],
-                    from_name="Alex",
+                    from_name=_SENDER_NAME,
                 )
+                # The email is physically out now — from here on a failure is a
+                # bookkeeping error, NOT a delivery failure. Don't flip it to
+                # 'failed' or refund the slot for that.
+                sent_ok = True
+                sent_count += 1
                 await execute(
                     """
                     UPDATE emails
@@ -134,20 +136,32 @@ async def run_bulk_send(run_id: int) -> None:
                     "UPDATE pipeline_runs SET emails_sent = emails_sent + 1 WHERE id = $1",
                     run_id,
                 )
-                sent_count += 1
+                # Enroll the lead in a follow-up sequence so the scheduler
+                # keeps nudging until they reply. No-op if follow-ups are off.
+                await sequences.enroll(draft["lead_id"], from_name=_SENDER_NAME)
             except sender.SenderNotConfigured:
+                await send_quota.release_send_slot()  # never sent — give the slot back
                 await _mark_status(run_id, "failed", finish=True)
                 log.warning("[bulk %s] lost SMTP config mid-run", run_id)
                 return
             except Exception as e:  # noqa: BLE001
-                log.warning(
-                    "[bulk %s] send failed for draft %s → %s: %s",
-                    run_id, draft["id"], draft["email"], e,
-                )
-                await execute(
-                    "UPDATE emails SET status='failed' WHERE id=$1",
-                    draft["id"],
-                )
+                if not sent_ok:
+                    await send_quota.release_send_slot()  # send failed — don't waste the quota
+                    log.warning(
+                        "[bulk %s] send failed for draft %s → %s: %s",
+                        run_id, draft["id"], draft["email"], e,
+                    )
+                    await execute(
+                        "UPDATE emails SET status='failed' WHERE id=$1",
+                        draft["id"],
+                    )
+                else:
+                    # Delivered, but a follow-up bookkeeping step threw. Keep it
+                    # 'sent' and keep the slot; just log the bookkeeping error.
+                    log.warning(
+                        "[bulk %s] post-send bookkeeping failed for draft %s (email WAS sent): %s",
+                        run_id, draft["id"], e,
+                    )
 
             # Pace between sends.
             try:

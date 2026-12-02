@@ -20,6 +20,10 @@ import {
   Zap,
   Users,
   Sparkles,
+  Briefcase,
+  Megaphone,
+  Mic,
+  Palette,
 } from "lucide-react";
 
 // Navigation items configuration
@@ -57,6 +61,34 @@ const NAV_ITEMS = [
     label: "QUIRLBOT",
     icon: Sparkles,
     path: "/quirlbot",
+    shortcut: null,
+  },
+  {
+    id: "freezoner",
+    label: "FreeZoner",
+    icon: Briefcase,
+    path: "/freezoner",
+    shortcut: null,
+  },
+  {
+    id: "fima",
+    label: "FIMA",
+    icon: Palette,
+    path: "/fima",
+    shortcut: null,
+  },
+  {
+    id: "autopp",
+    label: "AutoPP",
+    icon: Megaphone,
+    path: "/autopp",
+    shortcut: null,
+  },
+  {
+    id: "pronunciation",
+    label: "Pronunciation",
+    icon: Mic,
+    path: "/pronunciation",
     shortcut: null,
   },
 ];

@@ -21,9 +21,13 @@ Strategy:
     3. Dismiss the EU consent banner if it shows up.
     4. Scroll the results feed until no new cards load (or we hit the
        "You've reached the end" sentinel, or our ``max_results`` cap).
-    5. Extract name / website / phone / address / rating / lat+lon from
-       every card in one ``page.evaluate`` call (fast, no per-card nav).
-    6. Return ``OsmBusiness`` records with ``source="google_maps"`` so
+    5. Extract name / address / rating / lat+lon / place href from every
+       card in one ``page.evaluate`` call.
+    6. Open each place page in a small tab pool (time-boxed) for website,
+       phone, full address and category. Google's list cards stopped
+       carrying website/phone, so without this step every lead was
+       contactless and got pruned.
+    7. Return ``OsmBusiness`` records with ``source="google_maps"`` so
        the rest of the pipeline is unchanged.
 
 Failure mode:
@@ -78,6 +82,8 @@ _EXTRACT_JS = r"""
 
   const phoneRe = /(\+?\d[\d\s().\-]{6,}\d)/;
   const latlonRe = /@(-?\d+\.\d+),(-?\d+\.\d+)/;
+  // Current place hrefs carry coordinates as "!3d<lat>!4d<lon>" (no "@").
+  const latlonDataRe = /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/;
   const placeIdRe = /!1s(0x[0-9a-fA-F]+:[0-9a-fA-FxX]+)/;
   const hoursRe  = /\b(Open|Closed|Closes|Opens|Permanently|Temporarily|24 hours)\b/i;
   const addrHint = /\b(Rd|Road|St|Street|Ave|Avenue|Blvd|Boulevard|Lane|Ln|Drive|Dr|Highway|Hwy|Floor|Fl|Tower|Building|Bldg|Block|Suite|Ste|Plaza|Market|Square|Sector)\b/i;
@@ -170,7 +176,7 @@ _EXTRACT_JS = r"""
 
     let lat = null, lon = null;
     if (href) {
-      const m = href.match(latlonRe);
+      const m = href.match(latlonDataRe) || href.match(latlonRe);
       if (m) { lat = parseFloat(m[1]); lon = parseFloat(m[2]); }
     }
 
@@ -186,7 +192,54 @@ _EXTRACT_JS = r"""
 })()
 """
 
-_END_MARKER_SNIPPET = "You've reached the end"
+# Scrolls the feed by bringing its last card into view (setting scrollTop on
+# the feed alone stopped triggering Google's lazy loader, capping runs at ~20
+# cards) and reports the card count + whether the end-of-list marker showed.
+_SCROLL_JS = r"""
+(() => {
+  const feed = document.querySelector('div[role="feed"]');
+  if (!feed) return { count: 0, end: true };
+  const cards = feed.querySelectorAll('a[href*="/maps/place/"]');
+  if (cards.length) cards[cards.length - 1].scrollIntoView({ block: 'end' });
+  feed.scrollTop = feed.scrollHeight;
+  const end = (feed.innerText || '').toLowerCase().includes("you've reached the end");
+  return { count: cards.length, end };
+})()
+"""
+
+# Runs on a single place page. Google's list cards no longer carry website or
+# phone, so these come from the place panel's stable data-item-id attributes.
+_DETAIL_JS = r"""
+(() => {
+  const q = (s) => document.querySelector(s);
+  const h1 = q('h1');
+  const site = q('a[data-item-id="authority"]');
+  const phone = q('button[data-item-id^="phone:tel:"]');
+  const addr = q('button[data-item-id="address"]');
+  const cat = q('button[jsaction*="category"]');
+  const closed = Array.from(document.querySelectorAll('span'))
+    .some((s) => (s.textContent || '').trim() === 'Permanently closed');
+  return {
+    name: h1 ? h1.innerText.trim() : null,
+    website: site ? site.href : null,
+    phone: phone ? (phone.getAttribute('data-item-id') || '').replace(/^phone:tel:/, '') : null,
+    address: addr ? (addr.getAttribute('aria-label') || '').replace(/^\s*Address:\s*/i, '').trim() : null,
+    category: cat ? cat.innerText.trim() : null,
+    closed,
+  };
+})()
+"""
+_DETAIL_READY_SELECTOR = (
+    'a[data-item-id="authority"], button[data-item-id^="phone:tel:"], '
+    'button[data-item-id="address"]'
+)
+_DETAIL_CONCURRENCY = 4          # parallel place tabs (light: images/fonts blocked)
+_DETAIL_BUDGET_SEC = 210.0       # whole detail phase; unvisited cards keep list data
+_DETAIL_NAV_TIMEOUT_MS = 25_000
+
+
+class _GoogleBlocked(Exception):
+    """Google served its /sorry/ "unusual traffic" interstitial."""
 
 
 # --------------------------------------------------------------------------- #
@@ -267,15 +320,15 @@ async def scrape_gmaps(
                 viewport={"width": 1400, "height": 900},
                 timezone_id="America/New_York",
             )
-            # Skip heavy media to keep RAM + time low on the user's M2/8GB.
-            await context.route(
-                "**/*",
-                lambda route: (
-                    asyncio.ensure_future(route.abort())
-                    if route.request.resource_type in ("image", "font", "media")
-                    else asyncio.ensure_future(route.continue_())
-                ),
-            )
+            # Skip heavy media to keep RAM + time low on the user's M2/8GB. Use an
+            # async handler that AWAITS abort/continue — the old lambda fired them as
+            # floating tasks (unawaited), which races the page load and warns.
+            async def _route(route):
+                if route.request.resource_type in ("image", "font", "media"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await context.route("**/*", _route)
             page = await context.new_page()
 
             try:
@@ -289,20 +342,29 @@ async def scrape_gmaps(
             await _dismiss_consent(page)
 
             # Wait for the results feed. Google sometimes bounces us straight
-            # to a single place page (zero-text query, exact match, etc.); in
-            # that case we extract nothing and let OSM handle fallback.
+            # to a single place page (exact-match query); read that one place.
             try:
                 await page.wait_for_selector(_FEED_SELECTOR, timeout=15_000)
             except PWTimeout:
-                log.info("[gmaps] no results feed for %r — letting OSM fallback try", query)
+                raw = await _single_place_card(page)
+                if not raw:
+                    log.info("[gmaps] no results feed for %r, letting OSM fallback try", query)
                 await browser.close()
-                return []
+                return _normalize(raw, location=location_query)
 
             # Scroll until the feed stops producing new cards.
             await _scroll_feed_fully(page, max_results=max_results)
 
             # One-shot extraction of every card now rendered.
-            raw = await page.evaluate(_EXTRACT_JS)
+            raw = (await page.evaluate(_EXTRACT_JS) or [])[:max_results]
+            await page.close()
+
+            # List cards carry no website/phone any more, so open each place.
+            # A failure here must not throw away the cards we already have.
+            try:
+                await _enrich_from_place_pages(context, raw)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[gmaps] detail phase failed (%s), keeping list data", exc)
             await browser.close()
 
     except Exception as exc:  # noqa: BLE001
@@ -342,24 +404,16 @@ async def _dismiss_consent(page) -> None:
 
 async def _scroll_feed_fully(page, *, max_results: int) -> None:
     """Scroll the results sidebar until no new cards appear."""
-    feed_handle = await page.query_selector(_FEED_SELECTOR)
-    if not feed_handle:
-        return
-
     prev = -1
     stale = 0
     for round_ix in range(_SCROLL_MAX_ROUNDS):
-        count = await page.evaluate(
-            """el => el.querySelectorAll('a[href*="/maps/place/"]').length""",
-            feed_handle,
-        )
+        state = await page.evaluate(_SCROLL_JS) or {}
+        count = int(state.get("count") or 0)
         if count >= max_results:
             log.info("[gmaps] hit cap (%d cards >= %d)", count, max_results)
             break
 
-        # End-of-results sentinel
-        body_txt = await page.evaluate("() => document.body?.innerText || ''")
-        if _END_MARKER_SNIPPET.lower() in (body_txt or "").lower():
+        if state.get("end"):
             log.info("[gmaps] reached end sentinel after %d cards", count)
             break
 
@@ -372,10 +426,107 @@ async def _scroll_feed_fully(page, *, max_results: int) -> None:
             stale = 0
         prev = count
 
-        await page.evaluate(
-            "el => { el.scrollTop = el.scrollHeight; }", feed_handle
-        )
         await asyncio.sleep(_SCROLL_PAUSE_SEC)
+
+
+def _with_english(href: str) -> str:
+    """Force hl=en so the detail panel's aria labels ("Address: …") are stable."""
+    parts = urllib.parse.urlsplit(href)
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query) if k != "hl"]
+    query.append(("hl", "en"))
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+
+async def _read_place_page(page, href: str) -> Optional[dict]:
+    """Open one place page and pull website / phone / address / category."""
+    from playwright.async_api import TimeoutError as PWTimeout  # local import
+
+    await page.goto(_with_english(href), wait_until="domcontentloaded",
+                    timeout=_DETAIL_NAV_TIMEOUT_MS)
+    if "/sorry/" in page.url:
+        raise _GoogleBlocked()
+    try:
+        await page.wait_for_selector("h1", timeout=10_000)
+    except PWTimeout:
+        return None
+    try:
+        await page.wait_for_selector(_DETAIL_READY_SELECTOR, timeout=4_000)
+    except PWTimeout:
+        pass  # place with no contact rows at all; still read what's there
+    return await page.evaluate(_DETAIL_JS)
+
+
+async def _enrich_from_place_pages(context, cards: list[dict]) -> None:
+    """Fill each card in place from its detail page, using a small tab pool.
+
+    Bounded by _DETAIL_BUDGET_SEC so a huge result set can't stall the run;
+    cards not reached keep their list-view data. Stops early if Google starts
+    serving its rate-limit interstitial.
+    """
+    todo = [c for c in cards if c.get("href")]
+    if not todo:
+        return
+    queue: asyncio.Queue = asyncio.Queue()
+    for c in todo:
+        queue.put_nowait(c)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _DETAIL_BUDGET_SEC
+    blocked = asyncio.Event()
+    done = 0
+
+    async def _worker() -> None:
+        nonlocal done
+        page = await context.new_page()
+        try:
+            while not queue.empty() and not blocked.is_set() and loop.time() < deadline:
+                card = queue.get_nowait()
+                try:
+                    detail = await _read_place_page(page, card["href"])
+                except _GoogleBlocked:
+                    blocked.set()
+                    break
+                except Exception as exc:  # noqa: BLE001 (one bad place never sinks the batch)
+                    log.debug("[gmaps] detail page failed for %s: %s", card.get("name"), exc)
+                    continue
+                if not detail:
+                    continue
+                done += 1
+                for key in ("website", "phone", "address", "category"):
+                    if detail.get(key):
+                        card[key] = detail[key]
+                card["closed"] = bool(detail.get("closed"))
+        finally:
+            await page.close()
+
+    await asyncio.gather(*(_worker() for _ in range(min(_DETAIL_CONCURRENCY, len(todo)))))
+    if blocked.is_set():
+        log.warning("[gmaps] Google rate-limited detail pages after %d/%d places", done, len(todo))
+    log.info(
+        "[gmaps] detail pages read for %d/%d places (%d with website, %d with phone)",
+        done, len(todo),
+        sum(1 for c in todo if c.get("website")), sum(1 for c in todo if c.get("phone")),
+    )
+
+
+async def _single_place_card(page) -> list[dict]:
+    """When search jumps straight to one place, read it as a one-card result."""
+    if "/maps/place/" not in page.url:
+        return []
+    try:
+        await page.wait_for_selector("h1", timeout=5_000)
+        detail = await page.evaluate(_DETAIL_JS)
+    except Exception:  # noqa: BLE001
+        return []
+    if not detail or not detail.get("name"):
+        return []
+    detail["href"] = page.url
+    m = re.search(r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)", page.url) or \
+        re.search(r"@(-?\d+\.\d+),(-?\d+\.\d+)", page.url)
+    if m:
+        detail["lat"], detail["lon"] = float(m.group(1)), float(m.group(2))
+    pid = re.search(r"!1s(0x[0-9a-fA-F]+:[0-9a-fA-FxX]+)", page.url)
+    detail["placeId"] = pid.group(1) if pid else None
+    return [detail]
 
 
 def _clean_phone(raw: Optional[str]) -> Optional[str]:
@@ -394,12 +545,21 @@ def _clean_website(raw: Optional[str]) -> Optional[str]:
     if not raw:
         return None
     url = raw.strip()
-    if not url or "google.com" in url:
-        # Google sometimes fills the website slot with a GMB redirector URL
-        # pointing back to google.com — that's useless to the analyzer.
+    if not url:
         return None
     if not (url.startswith("http://") or url.startswith("https://")):
         url = "https://" + url
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host == "google.com" or host.endswith(".google.com"):
+        # Google sometimes wraps the real site in a /url?q=<target> redirect.
+        if parts.path.startswith("/url"):
+            params = urllib.parse.parse_qs(parts.query)
+            target = (params.get("q") or params.get("url") or [None])[0]
+            return _clean_website(target) if target else None
+        # Google Sites pages are real business sites; anything else on
+        # google.com (Maps, GMB redirectors) is useless to the analyzer.
+        return url if host == "sites.google.com" else None
     return url
 
 
@@ -408,8 +568,8 @@ def _normalize(raw_cards: list[dict], *, location: str) -> list[OsmBusiness]:
     seen_place_ids: set[str] = set()
     for i, c in enumerate(raw_cards):
         name = (c.get("name") or "").strip()
-        if not name:
-            continue
+        if not name or c.get("closed"):
+            continue  # permanently closed businesses are dead leads
 
         place_id = c.get("placeId") or ""
         if place_id and place_id in seen_place_ids:
@@ -437,6 +597,7 @@ def _normalize(raw_cards: list[dict], *, location: str) -> list[OsmBusiness]:
                 raw_tags={
                     "gmaps_place_id": place_id,
                     "gmaps_href": c.get("href"),
+                    "gmaps_category": c.get("category"),
                     "rating": c.get("rating"),
                     "reviews": c.get("reviews"),
                     "scrape_location_query": location,

@@ -104,15 +104,34 @@ TECH_STACK: tuple[str, ...] = (
     "TypeScript", "React", "Next.js", "Node.js", "React Native", "AWS",
 )
 
+# Live per-lead web research (Claude Code WebSearch/WebFetch) is the freshest,
+# most specific "why now" hook but costs ~4 min/lead, so it can't run on a whole
+# batch. Instead we spend it on the HOTTEST leads: those whose 0-100 intent-signal
+# score clears this bar (a real hiring/funding trigger scores ~35-45), capped per
+# run so the batch stays bounded. Tunable via env.
+HOT_LEAD_SIGNAL_THRESHOLD: int = int(os.getenv("HOT_LEAD_SIGNAL_THRESHOLD", "40"))
+MAX_DEEP_RESEARCH_PER_RUN: int = int(os.getenv("MAX_DEEP_RESEARCH_PER_RUN", "10"))
+
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
 def email_signature() -> str:
-    """Return the plain-text signature block used at the end of drafts."""
+    """Return the plain-text signature block used at the end of drafts.
+
+    No leading em dash before the name: a "— Alex" sign-off is one of the
+    clearest AI tells, and a human typing in Gmail just types their name.
+    The company/tagline separator is only added when a tagline is set, so
+    an empty tagline doesn't leave a dangling " ·".
+    """
+    company_line = (
+        f"{COMPANY_NAME} · {COMPANY_TAGLINE}"
+        if COMPANY_TAGLINE.strip()
+        else COMPANY_NAME
+    )
     return (
-        f"— {COMPANY_SENDER_NAME}\n"
-        f"{COMPANY_NAME} · {COMPANY_TAGLINE}\n"
+        f"{COMPANY_SENDER_NAME}\n"
+        f"{company_line}\n"
         f"{COMPANY_WEBSITE}\n"
         f"{COMPANY_CONTACT_EMAIL}"
     )
@@ -173,6 +192,20 @@ try:
     MONTHLY_BUDGET_USD: float = float(os.getenv("MONTHLY_BUDGET_USD", "25.0"))
 except ValueError:
     MONTHLY_BUDGET_USD = 25.0
+
+
+# --------------------------------------------------------------------------- #
+# AutoPP — LinkedIn "one central app" credentials (Option B)
+# --------------------------------------------------------------------------- #
+# Register ONE LinkedIn app once (developer.linkedin.com), add "Sign In with
+# LinkedIn using OpenID Connect" + "Share on LinkedIn" (both self-serve, no
+# review for personal-profile posting), register the redirect URL shown in the
+# AutoPP Connect panel, then put its Client ID + Primary Client Secret here.
+# When both are set, AutoPP's LinkedIn connect becomes a one-click login popup
+# with no per-user credential entry (workers/autopp/oauth.py reads these).
+# A user login can NEVER produce these — they identify the registered app.
+LINKEDIN_CLIENT_ID: str = os.getenv("LINKEDIN_CLIENT_ID", "").strip()
+LINKEDIN_CLIENT_SECRET: str = os.getenv("LINKEDIN_CLIENT_SECRET", "").strip()
 
 
 def claude_is_configured() -> bool:

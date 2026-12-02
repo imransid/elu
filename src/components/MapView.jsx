@@ -132,9 +132,16 @@ const MapView = forwardRef(function MapView({ onLocationSelect }, ref) {
       worldCopyJump: true,
     });
 
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      subdomains: 'abcd',
-      maxZoom: 19,
+    // Esri dark gray canvas: free, no API key. CARTO's dark_all now serves an
+    // "API KEY REQUIRED" tile, and tile.openstreetmap.org 403s the packaged
+    // app (file:// sends no Referer). Base = land/water + country names,
+    // Reference = city labels on top.
+    const esri = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas';
+    L.tileLayer(`${esri}/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`, {
+      maxZoom: 16,
+    }).addTo(map);
+    L.tileLayer(`${esri}/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`, {
+      maxZoom: 16,
     }).addTo(map);
 
     map.on('click', (e) => {
