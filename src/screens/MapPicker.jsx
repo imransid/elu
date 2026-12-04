@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
+  ArrowRight,
   Briefcase,
   Loader2,
   MapPin,
@@ -21,7 +22,11 @@ import {
   Search,
 } from 'lucide-react';
 import MapView from '../components/MapView.jsx';
-import { startPipeline } from '../api/client.js';
+import { getPipelineRuns, startPipeline } from '../api/client.js';
+import { useRunningPipelines } from '../lib/useRunningPipelines.js';
+import { useConfirm } from '../components/ConfirmDialog.jsx';
+
+const sameText = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
 
 const BUSINESS_TYPES = [
   'Design Agency',
@@ -79,6 +84,8 @@ function labelFor(row) {
 
 export default function MapPicker() {
   const navigate = useNavigate();
+  const confirm = useConfirm();
+  const running = useRunningPipelines(5000);
   const mapRef = useRef(null);
   const searchAbortRef = useRef(null);
   const debounceRef = useRef(null);
@@ -122,7 +129,9 @@ export default function MapPicker() {
       try {
         const rows = await geocodeSearch(q, controller.signal);
         setSearchResults(rows);
-        setShowDropdown(true);
+        // Only pop the list open while the user is typing — a map click also
+        // fills the box, and shouldn't drop suggestions over the map.
+        setShowDropdown(document.activeElement === inputRef.current);
       } catch (err) {
         if (err.name !== 'AbortError') {
           setError('Search failed. Check your internet connection.');
@@ -180,6 +189,27 @@ export default function MapPicker() {
           ? `${selectedLocation.city}, ${selectedLocation.country}`
           : selectedLocation?.city) ||
         typed;
+
+      // Pipelines keep running after you leave their page — don't start an
+      // identical one on top (it doubles the scraping and splits the leads).
+      const { runs } = await getPipelineRuns();
+      const duplicate = (runs || []).find(
+        (r) => r.status === 'running' && sameText(r.location, locationStr) && sameText(r.business_type, businessType)
+      );
+      if (duplicate) {
+        setIsStarting(false);
+        const openIt = await confirm({
+          title: 'This search is already running',
+          message:
+            `Pipeline #${duplicate.id} is already looking for ${businessType} in ` +
+            `${locationStr.split(',')[0]}. Starting it again would repeat the work and split the leads between two lists.`,
+          confirmLabel: `Open Pipeline #${duplicate.id}`,
+          cancelLabel: 'Stay here',
+        });
+        if (openIt) navigate(`/pipeline/${duplicate.id}`);
+        return;
+      }
+
       const result = await startPipeline(locationStr, businessType);
       navigate(`/pipeline/${result.run_id}`);
     } catch (err) {
@@ -221,6 +251,40 @@ export default function MapPicker() {
           Type a city, state, or country — we'll find all matching businesses there.
         </p>
       </div>
+
+      {/* Pipelines keep running in the background — show them so leaving
+          the live view never looks like the work stopped. */}
+      {running.length > 0 && (
+        <div
+          className="glass-card"
+          style={{
+            padding: '12px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            borderColor: 'rgba(6, 182, 212, 0.35)',
+            background: 'rgba(6, 182, 212, 0.07)',
+          }}
+        >
+          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-accent-cyan)', textTransform: 'uppercase', letterSpacing: 0.5 }}>
+            {running.length === 1 ? 'A pipeline is still running' : `${running.length} pipelines are still running`}
+          </div>
+          {running.map((r) => (
+            <div key={r.id} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Loader2 size={15} className="animate-spin" color="var(--color-accent-cyan)" />
+              <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <strong style={{ color: 'var(--color-text-primary)' }}>Pipeline #{r.id}</strong>
+                {' · '}{r.business_type} in {r.location.split(',')[0]}
+                {' · '}{r.leads_scraped} scraped · started {new Date(r.started_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </div>
+              <button className="btn btn-secondary" style={{ padding: '6px 12px' }} onClick={() => navigate(`/pipeline/${r.id}`)}>
+                View progress
+                <ArrowRight size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Primary location search — now lives above the map, not on top of it. */}
       <div style={{ position: 'relative', zIndex: 600 }}>
@@ -269,7 +333,7 @@ export default function MapPicker() {
               top: 'calc(100% + 4px)',
               left: 0,
               right: 0,
-              background: 'rgba(15, 15, 26, 0.98)',
+              background: 'var(--color-surface-150)',
               border: '1px solid var(--color-surface-300)',
               borderRadius: 'var(--radius-md)',
               boxShadow: 'var(--shadow-lg)',
@@ -505,9 +569,9 @@ export default function MapPicker() {
               </li>
               <li>~0.2–0.6 sec delay between scrapes (configurable in Settings).</li>
               <li>
-                Leads with <strong>no website and no email</strong> are
-                auto-removed after scraping — you'll see the count in the
-                live "Pruned" stat.
+                Leads with <strong>no way to contact them</strong> (no email,
+                phone, WhatsApp or real website) are auto-removed after
+                scraping — you'll see the count in the live "Pruned" stat.
               </li>
             </ul>
           </div>

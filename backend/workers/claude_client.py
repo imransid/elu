@@ -35,10 +35,23 @@ import asyncio
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 log = logging.getLogger("eluinstnt.claude_client")
+
+from workers import ai_core  # noqa: E402
+from workers.ai_core import AIError  # noqa: E402
+
+API_MODELS_URL = "https://api.anthropic.com/v1/models"
+# Shown until the live model list can be fetched (needs a key).
+FALLBACK_MODELS = [
+    {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"},
+    {"id": "claude-sonnet-5", "display_name": "Claude Sonnet 5"},
+    {"id": "claude-haiku-4-5-20251001", "display_name": "Claude Haiku 4.5"},
+]
+
 
 
 # --------------------------------------------------------------------------- #
@@ -179,7 +192,10 @@ def _estimate_cost_usd(
     rate, cache *writes* (5-min TTL) cost ~1.25x. ``input_tokens`` from the API
     is already the uncached remainder, so the three input buckets are additive.
     """
-    rates = _PRICING_USD_PER_MTOK.get(model) or _PRICING_USD_PER_MTOK["claude-sonnet-4-6"]
+    m = (model or "").lower()
+    rates = _PRICING_USD_PER_MTOK.get(model) or (
+        (5.00, 25.00) if "opus" in m else (1.00, 5.00) if "haiku" in m else (3.00, 15.00)
+    )
     in_rate, out_rate = rates
     return (
         (input_tokens / 1_000_000) * in_rate
@@ -239,36 +255,79 @@ async def has_api_key() -> bool:
     return await resolve_api_key() is not None
 
 
-async def ping(model: str = "claude-haiku-4-5-20251001") -> tuple[bool, str]:
-    """Live connectivity check used by the UI's 'Test connection' button.
-
-    Sends a 1-token message so the round trip is real but costs ~nothing.
-    Returns (connected, human-readable detail).
-    """
+async def list_models() -> list[dict]:
+    """Models this key can use, from Anthropic's free /v1/models endpoint.
+    Raises AIError on failure."""
     key = await resolve_api_key()
     if not key:
-        return False, "No API key set."
+        raise AIError("missing_key", "Add an Anthropic API key first.", provider="claude", local=True)
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get(API_MODELS_URL, params={"limit": 100},
+                                 headers={"x-api-key": key, "anthropic-version": "2023-06-01"})
+    except (httpx.TimeoutException, httpx.TransportError) as e:
+        raise AIError("network", provider="claude", detail=type(e).__name__) from e
+    if r.status_code != 200:
+        raise _error_from_status(r.status_code, r.text, "")
+    return [
+        {"id": m.get("id"), "display_name": m.get("display_name") or m.get("id"),
+         "created_at": m.get("created_at")}
+        for m in (r.json().get("data") or []) if m.get("id")
+    ]
+
+
+async def ping(model: str = "") -> tuple[bool, str]:
+    """Connectivity check used by the UI's 'Test connection' button. Lists the
+    account's models — validates the key without spending any tokens."""
+    try:
+        models = await list_models()
+    except AIError as e:
+        return False, e.message
+    ai_core.close_circuits("claude")
+    return True, f"Connected — {len(models)} models available to this key."
+
+
+def _error_from_status(status: Optional[int], message: str, model: str) -> AIError:
+    low = (message or "").lower()
+    kw = dict(provider="claude", model=model, status=status, detail=message)
+    if status == 400:
+        if "credit balance" in low or "billing" in low:
+            return AIError("billing_required", "Your Anthropic account has no credit left. Add credits or pick another provider.", **kw)
+        return AIError("invalid_request", "Anthropic rejected the request: " + ai_core.sanitize(message, 200), **kw)
+    if status == 401:
+        return AIError("auth_failed", "Anthropic rejected the API key. Check it in Settings → Anthropic API.", **kw)
+    if status == 402:
+        return AIError("billing_required", "Billing problem on the Anthropic account.", **kw)
+    if status == 403:
+        return AIError("permission_denied", "This Anthropic key isn't allowed to use that model.", **kw)
+    if status == 404:
+        return AIError("model_unavailable", f"The model {model or '(unknown)'} isn't available to this Anthropic key. Pick another model.", **kw)
+    if status == 429:
+        return AIError("rate_limited", "Anthropic is rate-limiting this key. Try again shortly.", retry_after=30, **kw)
+    if status == 500:
+        return AIError("server_error", **kw)
+    if status in (502, 503, 504, 529):
+        return AIError("provider_unavailable", "Anthropic is overloaded or unavailable right now. Try again shortly.", **kw)
+    return AIError("unknown", f"Anthropic returned HTTP {status}.", **kw)
+
+
+def _map_exception(e: Exception, model: str) -> AIError:
     try:
         import anthropic
-    except ImportError:
-        return False, "`anthropic` package not installed (pip install anthropic)."
-    try:
-        client = anthropic.AsyncAnthropic(api_key=key, timeout=20)
-        await client.messages.create(
-            model=model,
-            max_tokens=1,
-            messages=[{"role": "user", "content": "ping"}],
-        )
-        return True, f"Connected ({model})."
-    except Exception as e:  # noqa: BLE001
-        status = getattr(e, "status_code", None)
-        if status == 401:
-            return False, "Invalid API key (401)."
-        if status == 402:
-            return False, "Billing issue on this key (402)."
-        if status == 404:
-            return False, f"Model not found: {model} (404)."
-        return False, f"Connection failed: {e}"
+    except ImportError:  # pragma: no cover
+        anthropic = None
+    if anthropic is not None:
+        if isinstance(e, anthropic.APITimeoutError):
+            return AIError("timeout", provider="claude", model=model, detail=type(e).__name__)
+        if isinstance(e, anthropic.APIConnectionError):
+            return AIError("network", provider="claude", model=model, detail=type(e).__name__)
+        if isinstance(e, anthropic.APIStatusError):
+            body = getattr(e, "message", "") or str(e)
+            return _error_from_status(getattr(e, "status_code", None), body, model)
+    if isinstance(e, asyncio.TimeoutError):
+        return AIError("timeout", provider="claude", model=model)
+    return AIError("unknown", "Claude call failed: " + ai_core.sanitize(str(e), 160), provider="claude", model=model)
 
 
 async def _monthly_cap_usd() -> float:
@@ -316,6 +375,8 @@ async def is_available() -> bool:
     a 401, which the call site logs and surfaces.
     """
     if not await resolve_api_key():
+        return False
+    if ai_core.check_circuit("claude"):
         return False
     spend = await _spend.get()
     cap = await _monthly_cap_usd()
@@ -405,43 +466,49 @@ async def generate(
       * 4xx errors (logged once)
       * Budget cap exceeded
     """
+    ai_core.reset_call_context()
+    t0 = time.monotonic()
+
+    async def _fail(err: AIError) -> None:
+        ai_core.maybe_open_circuit("claude", model, err)
+        ai_core.set_last_error(err)
+        log.warning("[claude] %s", err.log_line())
+        await ai_core.record_direct_call("claude", model, t0, ok=False, error=err)
+
     key = await resolve_api_key()
     if not key:
-        log.warning("[claude] No API key (settings or ANTHROPIC_API_KEY) — cannot call Claude")
+        await _fail(AIError("missing_key", "Add an Anthropic API key in Settings → Anthropic API.",
+                            provider="claude", model=model, local=True))
         return None
 
     # Lazy import — keeps the SDK out of the critical path for users who
-    # only ever use Ollama, and means a missing ``anthropic`` package
-    # only fails the Claude path (not the whole app).
+    # only ever use Ollama.
     try:
         import anthropic
     except ImportError:
-        log.error(
-            "[claude] `anthropic` package not installed. "
-            "Run: pip install anthropic"
-        )
+        await _fail(AIError("not_installed", "The `anthropic` Python package isn't installed (pip install anthropic).",
+                            provider="claude", model=model, local=True))
         return None
 
-    # Pre-flight cap check — saves an API call when we're already over budget.
-    if not await is_available():
+    paused = ai_core.check_circuit("claude", model)
+    if paused:
+        await _fail(paused)
+        return None
+    if await _spend.get() >= await _monthly_cap_usd():
+        await _fail(AIError("quota_exhausted", "Your Claude API monthly budget cap is reached.",
+                            provider="claude", model=model, local=True))
         return None
 
     sys_prompt = system or ""
     if format_json and not schema:
-        # Soft hint — only when we DON'T have a schema. With a schema we use
-        # native structured outputs below (constrained decoding), which
-        # guarantees schema-valid JSON, so the prose hint is unnecessary.
         sys_prompt = (
             (sys_prompt + "\n\n" if sys_prompt else "")
             + "Respond with ONLY a single valid JSON object, no prose, "
             "no markdown fences."
         )
 
-    client = anthropic.AsyncAnthropic(api_key=key, timeout=timeout)
+    client = anthropic.AsyncAnthropic(api_key=key, timeout=timeout, max_retries=0)
 
-    # Build request kwargs so we can adapt to per-model rules.
-    # When images are supplied, the user turn becomes a multimodal content
-    # list (images first, then the text) instead of a bare string.
     img_blocks = _image_content_blocks(image_paths) if image_paths else []
     user_content: Any = prompt
     if img_blocks:
@@ -452,82 +519,56 @@ async def generate(
         "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": user_content}],
     }
-    # System prompt with prompt caching. Wrapping it as a cache_control block
-    # lets the API reuse the prefix across calls that share the same system
-    # text (e.g. every lead in a pipeline run, or every post in an AutoPP
-    # batch) at ~0.1x input cost. Short prefixes simply don't cache (no error).
     if sys_prompt:
         create_kwargs["system"] = [{
             "type": "text",
             "text": sys_prompt,
             "cache_control": {"type": "ephemeral"},
         }]
-    # Opus 4.7 / 4.8 removed temperature/top_p/top_k — sending them 400s.
     if not _rejects_sampling(model):
         create_kwargs["temperature"] = temperature
-    # Structured outputs (GA): constrain the response to a JSON schema so the
-    # result is guaranteed parseable — no regex extraction, no silent fallback.
     if schema:
         create_kwargs["output_config"] = {
             "format": {"type": "json_schema", "schema": schema}
         }
 
-    # One automatic retry on transient errors (429, 5xx, network blips).
-    last_error: Optional[Exception] = None
-    for attempt in (1, 2):
+    # Retries with exponential backoff on transient errors only.
+    msg = None
+    last: Optional[AIError] = None
+    for attempt in range(1, 4):
         try:
             msg = await client.messages.create(**create_kwargs)
-        except anthropic.RateLimitError as e:
-            last_error = e
-            if attempt == 1:
-                log.warning("[claude] 429 rate limit; retrying once after 2s")
-                await asyncio.sleep(2)
-                continue
-            break
-        except anthropic.APIStatusError as e:
-            # 401 = bad key; 402 = billing; 404 = bad model name.
-            log.error(
-                "[claude] API error %s for model %s: %s",
-                getattr(e, "status_code", "?"), model, e,
-            )
-            return None
-        except (anthropic.APIConnectionError, asyncio.TimeoutError) as e:
-            last_error = e
-            if attempt == 1:
-                log.warning("[claude] connection error; retrying once: %s", e)
-                await asyncio.sleep(1)
-                continue
             break
         except Exception as e:  # noqa: BLE001
-            log.error("[claude] unexpected error: %s", e)
-            return None
-        else:
-            # Success — break out of the retry loop.
+            last = _map_exception(e, model)
+            if last.kind in ("rate_limited", "server_error", "provider_unavailable", "network") and attempt < 3:
+                delay = (last.retry_after or 0) if last.kind == "rate_limited" else 0
+                delay = min(30.0, max(delay, 2 ** (attempt - 1)))
+                log.warning("[claude] %s — retrying in %.0fs (attempt %d)", last.kind, delay, attempt)
+                await asyncio.sleep(delay)
+                continue
             break
-    else:
-        # for/else only runs if we didn't break — meaning all attempts failed.
-        log.error("[claude] all retries failed: %s", last_error)
+    if msg is None:
+        await _fail(last or AIError("unknown", provider="claude", model=model))
         return None
 
-    if last_error and "msg" not in dir():
-        # Defensive: if every attempt errored we may not have ``msg``.
-        return None
-
-    # Extract text content. Claude returns a list of content blocks; for
-    # a normal text response there's one TextBlock. We concatenate all
-    # text blocks defensively in case multi-block responses are used.
     try:
-        text_parts = [
-            getattr(block, "text", "")
-            for block in msg.content
+        text = "".join(
+            getattr(block, "text", "") for block in msg.content
             if getattr(block, "type", None) == "text"
-        ]
-        text = "".join(text_parts).strip()
+        ).strip()
     except Exception as e:  # noqa: BLE001
-        log.warning("[claude] failed to extract text: %s", e)
+        await _fail(AIError("invalid_response", "Claude's answer couldn't be read.", provider="claude",
+                            model=model, detail=str(e)))
+        return None
+    if not text:
+        stop = getattr(msg, "stop_reason", "")
+        await _fail(AIError("invalid_response",
+                            "Claude's answer was cut off (token limit)." if stop == "max_tokens" else "Claude returned an empty answer.",
+                            provider="claude", model=model, detail=str(stop)))
         return None
 
-    # Track spend. Token counts come back on every successful response.
+    usage: dict = {"billing": "paid_api", "cost_is_estimate": True}
     try:
         in_tok = int(getattr(msg.usage, "input_tokens", 0) or 0)
         out_tok = int(getattr(msg.usage, "output_tokens", 0) or 0)
@@ -535,14 +576,15 @@ async def generate(
         cache_write = int(getattr(msg.usage, "cache_creation_input_tokens", 0) or 0)
         cost = _estimate_cost_usd(model, in_tok, out_tok, cache_read, cache_write)
         await _spend.add(cost)
-        log.info(
-            "[claude] %s — in=%d out=%d cache(r=%d,w=%d) cost=$%.4f total=$%.4f",
-            model, in_tok, out_tok, cache_read, cache_write, cost, await _spend.get(),
-        )
+        usage.update({"input_tokens": in_tok + cache_write, "cached_input_tokens": cache_read,
+                      "output_tokens": out_tok, "cost_usd": cost})
+        log.info("[claude] %s — in=%d out=%d cache(r=%d,w=%d) est=$%.4f", model, in_tok, out_tok,
+                 cache_read, cache_write, cost)
     except Exception as e:  # noqa: BLE001
         log.debug("[claude] spend tracking failed: %s", e)
-
-    return text or None
+    ai_core.set_last_usage(usage)
+    await ai_core.record_direct_call("claude", model, t0, ok=True, usage=usage)
+    return text
 
 
 async def generate_json(
@@ -598,5 +640,7 @@ async def generate_json(
                 return json.loads(raw[start : end + 1])
             except json.JSONDecodeError:
                 pass
-        log.warning("[claude] response was not valid JSON: %s", raw[:200])
+        ai_core.set_last_error(AIError("invalid_response", "Claude's answer wasn't valid JSON.",
+                                       provider="claude", model=model))
+        log.warning("[claude] response was not valid JSON (%d chars)", len(raw))
         return None

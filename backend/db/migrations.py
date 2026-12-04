@@ -1168,6 +1168,54 @@ W: https://jumatechs.com/$sig$
         "idx_fima_projects_run",
         "CREATE INDEX IF NOT EXISTS idx_fima_projects_run ON fima_projects(run_id, id)",
     ),
+    # AI usage dashboard: real status (ok / error / skipped), the error class,
+    # billing class (free tier / paid API / subscription / local), thinking
+    # tokens, and whether cost_usd is an estimate. Additive only.
+    (
+        "ai_calls.usage_detail",
+        """
+        ALTER TABLE ai_calls
+            ADD COLUMN IF NOT EXISTS status           TEXT,
+            ADD COLUMN IF NOT EXISTS error_kind       TEXT,
+            ADD COLUMN IF NOT EXISTS billing          TEXT,
+            ADD COLUMN IF NOT EXISTS thinking_tokens  INTEGER DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS cost_is_estimate BOOLEAN DEFAULT TRUE
+        """,
+    ),
+    (
+        "ai_calls.usage_detail_backfill",
+        """
+        UPDATE ai_calls SET
+            status  = CASE WHEN success THEN 'ok' ELSE 'error' END,
+            billing = COALESCE(billing, CASE provider
+                        WHEN 'claude_code' THEN 'subscription'
+                        WHEN 'ollama'      THEN 'local'
+                        WHEN 'claude'      THEN 'paid_api'
+                        ELSE 'unknown' END),
+            error_kind = COALESCE(error_kind, CASE WHEN success THEN NULL ELSE 'unknown' END),
+            error_message = COALESCE(error_message, CASE WHEN success THEN NULL
+                        ELSE 'No error detail was recorded for this older call.' END)
+        WHERE status IS NULL
+        """,
+    ),
+    (
+        "idx_ai_calls_provider_model",
+        "CREATE INDEX IF NOT EXISTS idx_ai_calls_provider_model ON ai_calls(provider, model, created_at DESC)",
+    ),
+    # Send Mail: reusable message templates with {placeholders}.
+    (
+        "message_templates",
+        """
+        CREATE TABLE IF NOT EXISTS message_templates (
+            id          SERIAL PRIMARY KEY,
+            name        TEXT NOT NULL,
+            subject     TEXT NOT NULL,
+            body        TEXT NOT NULL,
+            created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    ),
 ]
 
 

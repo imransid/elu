@@ -52,6 +52,7 @@ import {
   updateSignatureTemplate,
   uploadAccountCv,
 } from "../api/client.js";
+import { useConfirm } from "../components/ConfirmDialog.jsx";
 
 const POLL_STATUS_MS = 60 * 1000;
 const MAX_TOTAL_BYTES = 15 * 1024 * 1024; // matches backend cap
@@ -826,13 +827,14 @@ function ComposeTab({ status, accountId = 0, signatures }) {
   );
 }
 
-// ----- Accounts manager (lives inside the Status tab) ----------------------
-function AccountsManager({
+// ----- Accounts manager (Status tab here; also the Send Mail SMTP tab) -----
+export function AccountsManager({
   accounts,
   activeAccountId,
   onAccountsChanged,
   onSelectAccount,
 }) {
+  const confirm = useConfirm();
   const [showForm, setShowForm] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [form, setForm] = useState({
@@ -981,8 +983,13 @@ function AccountsManager({
   };
 
   const remove = async (id, email) => {
-    if (!window.confirm(`Remove ${email}? This only removes it from the app.`))
-      return;
+    const confirmed = await confirm({
+      title: `Remove ${email}?`,
+      message: "This only removes the account from EluInstnt. Nothing in the mailbox itself is touched.",
+      confirmLabel: "Remove account",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     try {
       await deleteMailerAccount(id);
       await onAccountsChanged?.();
@@ -1472,6 +1479,7 @@ function SignatureTemplatesManager({
   activeAccountId = 0,
   onSignaturesChanged,
 }) {
+  const confirm = useConfirm();
   const templates = signatures?.templates || [];
   const accountDefaults = signatures?.account_defaults || {};
   const activeAccount = accounts.find((a) => a.id === activeAccountId);
@@ -1521,7 +1529,13 @@ function SignatureTemplatesManager({
   };
 
   const remove = async (t) => {
-    if (!window.confirm(`Delete the "${t.name}" signature template?`)) return;
+    const confirmed = await confirm({
+      title: `Delete the "${t.name}" signature?`,
+      message: "Accounts that used it as their default switch back to the Default signature.",
+      confirmLabel: "Delete signature",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     try {
       await deleteSignatureTemplate(t.id);
       await onSignaturesChanged?.();
@@ -1763,6 +1777,7 @@ function StatusTab({
   signatures = { templates: [], account_defaults: {}, default_signature: "" },
   onSignaturesChanged,
 }) {
+  const confirm = useConfirm();
   const [signature, setSignature] = useState("");
   const [sigLoaded, setSigLoaded] = useState(false);
   const [sigSaving, setSigSaving] = useState(false);
@@ -1950,12 +1965,13 @@ function StatusTab({
             className="btn btn-ghost"
             disabled={sigSaving}
             onClick={async () => {
-              if (
-                !window.confirm(
-                  "Clear your custom signature and revert to the default?",
-                )
-              )
-                return;
+              const confirmed = await confirm({
+                title: "Reset your signature?",
+                message: "Your custom signature is cleared and the built-in default is used again.",
+                confirmLabel: "Reset signature",
+                tone: "warning",
+              });
+              if (!confirmed) return;
               setSigSaving(true);
               try {
                 const saved = await setMailerSignature("");
@@ -2063,17 +2079,20 @@ export default function Mailer() {
     }
   }, []);
 
+  // The first load adopts the server-remembered active account; later loads
+  // (after adding/removing an account) keep the user's current pick. Without
+  // this flag the picker could never leave Default: id 0 always exists.
+  const firstAccountsLoadRef = useRef(true);
   const loadAccounts = useCallback(async () => {
     try {
       const data = await listMailerAccounts();
-      setAccounts(data.accounts || []);
-      // Adopt the server-remembered active account on first load, but only
-      // if it still exists (it may have been deleted).
-      setAccountId((cur) => {
-        const ids = new Set((data.accounts || []).map((a) => a.id));
-        if (ids.has(cur)) return cur;
-        return ids.has(data.active_id) ? data.active_id : 0;
-      });
+      const list = data.accounts || [];
+      const ids = new Set(list.map((a) => a.id));
+      const adoptActive = firstAccountsLoadRef.current && ids.has(data.active_id);
+      firstAccountsLoadRef.current = false;
+      setAccounts(list);
+      // Fall back to Default if the selected account was deleted.
+      setAccountId((cur) => (adoptActive ? data.active_id : ids.has(cur) ? cur : 0));
     } catch {
       setAccounts([]);
     }

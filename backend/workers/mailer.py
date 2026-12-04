@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
-from email.utils import parseaddr, parsedate_to_datetime
+from email.utils import formatdate, parseaddr, parsedate_to_datetime
 from typing import Optional
 
 import aiosmtplib
@@ -354,27 +354,51 @@ def _parse_date(parsed) -> Optional[datetime]:
         return None
     try:
         d = parsedate_to_datetime(parsed["Date"])
-        if d and d.tzinfo is not None:
-            d = d.astimezone(timezone.utc)
-        return d
+        if d is None:
+            return None
+        # A "-0000" zone ("unknown", RFC 5322) parses as a naive datetime;
+        # treat it as UTC so sorting never mixes naive and aware values.
+        if d.tzinfo is None:
+            return d.replace(tzinfo=timezone.utc)
+        return d.astimezone(timezone.utc)
     except (TypeError, ValueError):
         return None
 
 
-def _summary_from_item(item, address_header: str, *, unread: bool) -> Optional[InboxMessage]:
-    """Build a message preview from one FETCH item.
+# Previews only need the headers and the start of the body. Fetching the
+# first 32KB of each message as ONE literal gives exactly one FETCH part per
+# message and keeps a 50-message listing light (attachments aren't pulled).
+_PREVIEW_FETCH_ITEMS = "(BODY.PEEK[]<0.32768>)"
+
+
+def _fetch_parts(data) -> list[tuple[str, bytes]]:
+    """``(uid, literal)`` for each message in an imaplib UID FETCH response.
+
+    imaplib returns each message as a ``(prefix, literal)`` tuple followed by
+    a closing bytes chunk; depending on the server, ``UID n`` sits in either.
+    """
+    parts: list[tuple[str, bytes]] = []
+    for i, item in enumerate(data or []):
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+        if not isinstance(item[1], (bytes, bytearray)):
+            continue
+        m = re.search(rb"UID (\d+)", item[0] or b"")
+        if not m and i + 1 < len(data) and isinstance(data[i + 1], (bytes, bytearray)):
+            m = re.search(rb"UID (\d+)", data[i + 1])
+        parts.append((m.group(1).decode() if m else "", bytes(item[1])))
+    return parts
+
+
+def _summary_from_message(
+    uid_str: str, body_bytes: bytes, address_header: str, *, unread: bool
+) -> Optional[InboxMessage]:
+    """Build a message preview from one fetched message.
 
     ``address_header`` is the header whose address becomes the row's person:
     "From" for the inbox, "To" for Sent (Gmail shows the recipient on sent
-    mail). Returns None for malformed items.
+    mail). Returns None for messages that can't be parsed.
     """
-    if not isinstance(item, tuple) or len(item) < 2:
-        return None
-    response, body_bytes = item[0], item[1]
-    if not isinstance(body_bytes, (bytes, bytearray)):
-        return None
-    m = re.search(rb"UID (\d+)", response or b"")
-    uid_str = m.group(1).decode() if m else ""
     try:
         parsed = stdlib_email.message_from_bytes(body_bytes, policy=policy.default)
     except Exception:  # noqa: BLE001
@@ -463,13 +487,15 @@ def _list_messages_sync(limit: int, cfg: Optional[dict], *, folder: str) -> list
             if not uids:
                 return []
             uid_set = b",".join(uids)
-            status, data = client.uid(
-                "FETCH", uid_set, "(BODY.PEEK[HEADER] BODY.PEEK[TEXT])",
-            )
+            status, data = client.uid("FETCH", uid_set, _PREVIEW_FETCH_ITEMS)
             if status != "OK":
                 return []
-            for item in data:
-                summary = _summary_from_item(item, address_header, unread=not is_sent)
+            for uid_str, body_bytes in _fetch_parts(data):
+                if not uid_str:
+                    continue  # a row that can't be opened is no use
+                summary = _summary_from_message(
+                    uid_str, body_bytes, address_header, unread=not is_sent
+                )
                 if summary:
                     msgs.append(summary)
         finally:
@@ -800,6 +826,7 @@ async def send_manual_email(
     msg["Subject"] = subject
     msg["Reply-To"] = cfg["email"]
     msg["Message-ID"] = message_id
+    msg["Date"] = formatdate(localtime=True)  # required by RFC 5322; spam filters check it
     msg.set_content(final_body)
 
     attached_count, attached_bytes = _attach_files(msg, attachments)

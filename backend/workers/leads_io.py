@@ -260,6 +260,66 @@ def _norm_name_city(name: Any, city: Any) -> Optional[str]:
 # --------------------------------------------------------------------------- #
 # Export
 # --------------------------------------------------------------------------- #
+async def _export_rows(
+    pipeline_run_id: Optional[int],
+    status_filter: Optional[str],
+) -> list[dict]:
+    """Leads selected for export, projected to EXPORT_COLUMNS (shared by the
+    .xlsx and .csv exports so both always carry the same columns)."""
+    select_cols = ", ".join(f"l.{c}" for c, _ in EXPORT_COLUMNS)
+
+    where = []
+    args: list[Any] = []
+    if pipeline_run_id is not None:
+        args.append(pipeline_run_id)
+        where.append(f"l.pipeline_run_id = ${len(args)}")
+    if status_filter:
+        # latest-email status — uses a lateral subquery so we don't
+        # accidentally explode the row count when a lead has many emails.
+        args.append(status_filter)
+        where.append(
+            f"EXISTS (SELECT 1 FROM emails e WHERE e.lead_id = l.id "
+            f"AND e.status = ${len(args)}::email_status)"
+        )
+
+    sql = f"SELECT {select_cols} FROM leads l"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY l.id ASC"
+
+    rows = await fetch_all(sql, *args)
+    log.info("[leads_io] export: %d rows selected", len(rows))
+    return rows
+
+
+async def export_leads_to_csv(
+    *,
+    pipeline_run_id: Optional[int] = None,
+    status_filter: Optional[str] = None,
+) -> bytes:
+    """Build a .csv of all leads (or a filtered subset) and return its bytes.
+
+    Same columns as the .xlsx export, so it re-imports cleanly. Encoded as
+    UTF-8 with a BOM — without it Excel mis-reads non-Latin text (e.g.
+    Bengali business names) as mojibake.
+    """
+    rows = await _export_rows(pipeline_run_id, status_filter)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([h for _, h in EXPORT_COLUMNS])
+    for r in rows:
+        out_row = []
+        for col_name, _ in EXPORT_COLUMNS:
+            v = r.get(col_name)
+            if isinstance(v, datetime):
+                v = v.isoformat(sep=" ", timespec="seconds")
+            elif isinstance(v, (dict, list)):
+                v = str(v)
+            out_row.append("" if v is None else v)
+        writer.writerow(out_row)
+    return buf.getvalue().encode("utf-8-sig")
+
+
 async def export_leads_to_xlsx(
     *,
     pipeline_run_id: Optional[int] = None,
@@ -286,29 +346,7 @@ async def export_leads_to_xlsx(
         ) from e
 
     db_cols = [c for c, _ in EXPORT_COLUMNS]
-    select_cols = ", ".join(f"l.{c}" for c in db_cols)
-
-    where = []
-    args: list[Any] = []
-    if pipeline_run_id is not None:
-        args.append(pipeline_run_id)
-        where.append(f"l.pipeline_run_id = ${len(args)}")
-    if status_filter:
-        # latest-email status — uses a lateral subquery so we don't
-        # accidentally explode the row count when a lead has many emails.
-        args.append(status_filter)
-        where.append(
-            f"EXISTS (SELECT 1 FROM emails e WHERE e.lead_id = l.id "
-            f"AND e.status = ${len(args)}::email_status)"
-        )
-
-    sql = f"SELECT {select_cols} FROM leads l"
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY l.id ASC"
-
-    rows = await fetch_all(sql, *args)
-    log.info("[leads_io] export: %d rows selected", len(rows))
+    rows = await _export_rows(pipeline_run_id, status_filter)
 
     wb = Workbook()
     ws = wb.active

@@ -75,12 +75,21 @@ def _subscription_env() -> dict:
     """A copy of the environment with API-key auth removed, so `claude` uses the
     user's subscription (Keychain / OAuth) rather than the .env API key."""
     env = {k: v for k, v in os.environ.items() if k not in _AUTH_ENV_TO_STRIP}
+    env.pop("ELECTRON_RUN_AS_NODE", None)
     return env
 
 
 def is_available() -> bool:
-    """True if the ``claude`` CLI is installed and on PATH."""
-    return shutil.which(CLAUDE_BIN) is not None
+    """True if the ``claude`` CLI can be found — same detection as the Claude
+    Code provider (Settings path → PATH → standard install locations), so a
+    CLI that isn't on a GUI app's PATH is still found."""
+    from workers import claude_code_client as ccc
+    hit = ccc._resolve_cache.get("bin")
+    if hit is not None:
+        return hit[1] is not None
+    if shutil.which(CLAUDE_BIN):
+        return True
+    return any(p.is_file() for p in ccc._standard_locations())
 
 
 def _model_label(env: dict) -> str:
@@ -127,12 +136,31 @@ async def _run(
     Raises RuntimeError with an actionable message on any failure so the caller
     can surface it directly in the UI.
     """
-    args = [
-        CLAUDE_BIN, "-p",
+    from workers import claude_code_client as ccc
+    bin_path, how = await ccc.resolve_binary()
+    if not bin_path:
+        raise RuntimeError(
+            "Convinea isn't available: the `claude` CLI wasn't found "
+            f"({how}). Install it, set its path in Settings → Claude Code, "
+            "or switch the engine to 'API key'."
+        )
+    auth = await ccc.auth_status(bin_path)
+    if auth.get("logged_in") is False:
+        raise RuntimeError(
+            "Convinea isn't signed in. Run `claude` once in a terminal and sign in "
+            "with your Claude account, or switch the engine to 'API key'."
+        )
+    # System prompt via a temp file: no quoting / length limits on any OS.
+    fd, sys_file = tempfile.mkstemp(prefix="elu-fz-sys-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(system or "")
+    args = ccc._exec_prefix(bin_path) + [
+        "-p",
         "--output-format", "json",
         "--model", MODEL,
         "--safe-mode",
-        "--system-prompt", system,
+        "--no-session-persistence",
+        "--system-prompt-file", sys_file,
         "--tools", tools,  # "" disables all tools; "Read" allows only Read
     ]
     if json_schema is not None:
@@ -148,6 +176,16 @@ async def _run(
     # A long Opus turn over the network can hit a transient drop (socket closed,
     # overloaded, 5xx). Retry those a couple of times with backoff; a timeout is
     # NOT retried (it already waited the full budget, retrying would just double it).
+    try:
+        return await _run_attempts(args, prompt=prompt, timeout=timeout, cwd=cwd)
+    finally:
+        try:
+            os.unlink(sys_file)
+        except OSError:
+            pass
+
+
+async def _run_attempts(args: list, *, prompt: str, timeout: float, cwd: str | None) -> dict:
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:

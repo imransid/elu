@@ -40,6 +40,7 @@ import {
   Cpu,
   KeyRound,
   Milestone,
+  UserPlus,
 } from "lucide-react";
 import {
   freezonerAnalyze,
@@ -56,6 +57,11 @@ import {
   freezonerDeleteCv,
   freezonerSetOutcome,
 } from "../api/client.js";
+import ProviderKeyPanel from "../components/ProviderKeyPanel.jsx";
+import { useConfirm } from "../components/ConfirmDialog.jsx";
+
+// Paste shortcut label for the hints (⌘V on macOS, Ctrl+V elsewhere).
+const PASTE_KEY = /mac/i.test(navigator.platform || navigator.userAgent) ? "⌘V" : "Ctrl+V";
 
 // Accepted CV types (the file picker filter + drag-drop guard).
 const CV_ACCEPT = ".pdf,.docx,.txt,.doc,.rtf,.odt";
@@ -95,6 +101,7 @@ const CATEGORY_AUTO = {
 /* ========================================================================== */
 
 export default function FreeZoner() {
+  const confirm = useConfirm();
   const [profiles, setProfiles] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [editingProfile, setEditingProfile] = useState(null); // null | {} (new) | profile (edit)
@@ -169,6 +176,22 @@ export default function FreeZoner() {
     [profiles, selectedId],
   );
 
+  /* -- analysis engine (sidebar toggle + the setup step share it) -- */
+  const [engine, setEngine] = useState(null); // { engine, claude_code_available, api_key_set }
+  const refreshEngine = useCallback(async () => {
+    try {
+      setEngine(await freezonerGetEngine());
+    } catch (err) {
+      console.error("[freezoner] load engine failed", err);
+    }
+  }, []);
+  useEffect(() => {
+    refreshEngine();
+  }, [refreshEngine]);
+  const engineReady =
+    !!engine &&
+    (engine.engine === "claude_code" ? engine.claude_code_available : engine.api_key_set);
+
   /* -- CV upload / remove (per profile) -- */
   const [cvBusyId, setCvBusyId] = useState(null); // profile id currently extracting
 
@@ -210,7 +233,15 @@ export default function FreeZoner() {
 
   const removeCvFor = useCallback(
     async (profileId) => {
-      if (!window.confirm("Remove the CV from this profile?")) return;
+      const profile = profiles.find((p) => p.id === profileId);
+      const ok = await confirm({
+        title: "Remove the CV from this profile?",
+        message: "Analyses for this profile will be weaker until you upload a CV again.",
+        details: profile?.cv_filename ? [{ value: profile.cv_filename, label: "file" }] : undefined,
+        confirmLabel: "Remove CV",
+        tone: "danger",
+      });
+      if (!ok) return;
       try {
         const updated = await freezonerDeleteCv(profileId);
         setProfiles((prev) => prev.map((p) => (p.id === profileId ? { ...p, ...updated } : p)));
@@ -218,7 +249,7 @@ export default function FreeZoner() {
         window.alert("Couldn't remove the CV: " + (err?.response?.data?.detail || err.message));
       }
     },
-    [],
+    [confirm, profiles],
   );
 
   /* -- image drop / paste (multiple: the post + every screening question) -- */
@@ -307,10 +338,12 @@ export default function FreeZoner() {
   const runAnalyze = async () => {
     if (!selectedId || images.length === 0) return;
     if (!selectedProfile?.has_cv) {
-      const ok = window.confirm(
-        "This profile has no CV uploaded. The analysis will be weaker without it.\n\n" +
-          "Continue anyway?",
-      );
+      const ok = await confirm({
+        title: "Analyze without a CV?",
+        message: "This profile has no CV uploaded, so the match score and proposal will be weaker. You can upload one from the profile header.",
+        confirmLabel: "Analyze anyway",
+        tone: "warning",
+      });
       if (!ok) return;
     }
     setAnalyzing(true);
@@ -424,7 +457,7 @@ export default function FreeZoner() {
       style={{
         height: "100%",
         display: "grid",
-        gridTemplateColumns: "320px 1fr",
+        gridTemplateColumns: "300px minmax(0, 1fr)",
         gap: 0,
         overflow: "hidden",
       }}
@@ -471,7 +504,13 @@ export default function FreeZoner() {
                   onCvFile={(file) => handleCvFile(p.id, file)}
                   onRemoveCv={() => removeCvFor(p.id)}
                   onDelete={async () => {
-                    if (!window.confirm(`Delete profile "${p.name}"?`)) return;
+                    const ok = await confirm({
+                      title: `Delete profile "${p.name}"?`,
+                      message: "Its CV, skills and settings are removed. This can't be undone.",
+                      confirmLabel: "Delete profile",
+                      tone: "danger",
+                    });
+                    if (!ok) return;
                     await freezonerDeleteProfile(p.id);
                     await reloadProfiles();
                   }}
@@ -480,7 +519,7 @@ export default function FreeZoner() {
             </div>
           )}
 
-          <EngineToggle />
+          <EngineToggle info={engine} onInfo={setEngine} />
         </div>
       </aside>
 
@@ -489,102 +528,133 @@ export default function FreeZoner() {
         <div className="fz-main-pad">
           <ProfileHeader
             profile={selectedProfile}
+            hasProfiles={profiles.length > 0}
+            loading={profilesLoading}
+            onCreate={() => setEditingProfile({})}
             cvBusy={!!selectedProfile && cvBusyId === selectedProfile.id}
             onUpload={() => selectedProfile && pickCvFor(selectedProfile.id)}
             onCvFile={(file) => selectedProfile && handleCvFile(selectedProfile.id, file)}
             onRemoveCv={() => selectedProfile && removeCvFor(selectedProfile.id)}
           />
 
-          <DropZone
-            images={images}
-            onAdd={addImages}
-            onRemove={removeImage}
-            onClear={clearImages}
-          />
+          {/* Two columns on a wide pane: the job + its analysis on the left,
+              the setup guide (before) or proposal + milestones (after) on the right. */}
+          <div className={"fz-work" + (analysis?.ok ? "" : " is-setup")}>
+            <div className="fz-col">
+              <DropZone
+                fill={!analysis?.ok}
+                images={images}
+                onAdd={addImages}
+                onRemove={removeImage}
+                onClear={clearImages}
+              />
 
-          {/* Analyze button */}
-          {images.length > 0 && !analysis && (
-            <div className="fz-analyze-row">
-              <button
-                type="button"
-                className="fz-cta"
-                onClick={runAnalyze}
-                disabled={analyzing || !selectedId}
-              >
-                {analyzing ? (
-                  <>
-                    <Loader2 size={14} className="fz-spin" /> Analyzing
-                    screenshot…
-                  </>
-                ) : (
-                  <>
-                    <Sparkles size={14} /> Analyze with Claude Opus
-                  </>
-                )}
-              </button>
-              {!selectedId && (
-                <span className="fz-hint">
-                  Select a profile on the left first.
-                </span>
+              {/* Analyze button */}
+              {images.length > 0 && !analysis && (
+                <div className="fz-analyze-row">
+                  <button
+                    type="button"
+                    className="fz-cta"
+                    onClick={runAnalyze}
+                    disabled={analyzing || !selectedId || (!!engine && !engineReady)}
+                  >
+                    {analyzing ? (
+                      <>
+                        <Loader2 size={14} className="fz-spin" /> Analyzing
+                        screenshot…
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles size={14} /> Analyze with Claude Opus
+                      </>
+                    )}
+                  </button>
+                  {!selectedId ? (
+                    <span className="fz-hint">
+                      Create or select a profile first.
+                    </span>
+                  ) : (
+                    !!engine && !engineReady && (
+                      <span className="fz-hint">
+                        Set up the analysis engine first (see Get started).
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
+              {analysisError && (
+                <AnalysisErrorBlock
+                  error={analysisError}
+                  rawResponse={analysis?.raw_response}
+                  diagnostic={diagnostic}
+                  diagnosing={diagnosing}
+                  onRunDiagnostic={runDiagnostic}
+                />
+              )}
+
+              {/* Analysis result */}
+              {analysis?.ok && <OpportunityMeter analysis={analysis} proposal={proposal} />}
+              {analysis?.ok && <AnalysisCard analysis={analysis} />}
+            </div>
+
+            <div className="fz-col">
+              {!analysis?.ok && (
+                <GetStarted
+                  profile={selectedProfile}
+                  onCreateProfile={() => setEditingProfile({})}
+                  engine={engine}
+                  engineReady={engineReady}
+                  onEngineSaved={refreshEngine}
+                  onUseApiKey={async () => setEngine(await freezonerSetEngine("api"))}
+                  imageCount={images.length}
+                  analyzing={analyzing}
+                />
+              )}
+
+              {/* High-match auto-generation note */}
+              {analysis?.ok && autoNote && (proposing || planning) && (
+                <div className="fz-auto-note">
+                  <Sparkles size={13} /> {autoNote}
+                </div>
+              )}
+
+              {/* Proposal builder */}
+              {analysis?.ok && (
+                <ProposalBuilder
+                  tone={tone}
+                  setTone={setTone}
+                  length={length}
+                  setLength={setLength}
+                  proposing={proposing}
+                  proposal={proposal}
+                  error={proposalError}
+                  copyState={copyState}
+                  onGenerate={() => runProposal()}
+                  onCopy={copyProposal}
+                  canGenerate={(analysis.match_score ?? 0) >= 30}
+                  jobCategory={analysis.parsed_job?.job_category}
+                  clientName={analysis.parsed_job?.client_name}
+                  critique={proposal?.critique}
+                />
+              )}
+
+              {/* Outcome tracking — mark what the proposal actually got */}
+              {analysis?.ok && proposal?.proposal && analysis.analysis_id && (
+                <OutcomeTracker analysisId={analysis.analysis_id} />
+              )}
+
+              {/* Milestone plan */}
+              {analysis?.ok && (
+                <MilestonesCard
+                  plan={milestones}
+                  planning={planning}
+                  error={milestonesError}
+                  onGenerate={() => runMilestones()}
+                  canGenerate={(analysis.match_score ?? 0) >= 30}
+                />
               )}
             </div>
-          )}
-          {analysisError && (
-            <AnalysisErrorBlock
-              error={analysisError}
-              rawResponse={analysis?.raw_response}
-              diagnostic={diagnostic}
-              diagnosing={diagnosing}
-              onRunDiagnostic={runDiagnostic}
-            />
-          )}
-
-          {/* Analysis result */}
-          {analysis?.ok && <OpportunityMeter analysis={analysis} proposal={proposal} />}
-          {analysis?.ok && <AnalysisCard analysis={analysis} />}
-
-          {/* High-match auto-generation note */}
-          {analysis?.ok && autoNote && (proposing || planning) && (
-            <div className="fz-auto-note">
-              <Sparkles size={13} /> {autoNote}
-            </div>
-          )}
-
-          {/* Proposal builder */}
-          {analysis?.ok && (
-            <ProposalBuilder
-              tone={tone}
-              setTone={setTone}
-              length={length}
-              setLength={setLength}
-              proposing={proposing}
-              proposal={proposal}
-              error={proposalError}
-              copyState={copyState}
-              onGenerate={() => runProposal()}
-              onCopy={copyProposal}
-              canGenerate={(analysis.match_score ?? 0) >= 30}
-              jobCategory={analysis.parsed_job?.job_category}
-              clientName={analysis.parsed_job?.client_name}
-              critique={proposal?.critique}
-            />
-          )}
-
-          {/* Outcome tracking — mark what the proposal actually got */}
-          {analysis?.ok && proposal?.proposal && analysis.analysis_id && (
-            <OutcomeTracker analysisId={analysis.analysis_id} />
-          )}
-
-          {/* Milestone plan */}
-          {analysis?.ok && (
-            <MilestonesCard
-              plan={milestones}
-              planning={planning}
-              error={milestonesError}
-              onGenerate={() => runMilestones()}
-              canGenerate={(analysis.match_score ?? 0) >= 30}
-            />
-          )}
+          </div>
         </div>
       </section>
 
@@ -612,30 +682,16 @@ export default function FreeZoner() {
 // Engine toggle — choose how FreeZoner reaches Claude: the local `claude` CLI
 // (your subscription, no API key) or the Anthropic API key. Lives in the
 // sidebar so it's set once and applies to both analysis and proposals.
-function EngineToggle() {
-  const [info, setInfo] = useState(null); // { engine, claude_code_available, api_key_set }
+function EngineToggle({ info, onInfo }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-
-  const refresh = useCallback(async () => {
-    try {
-      setInfo(await freezonerGetEngine());
-      setError("");
-    } catch (err) {
-      setError(err?.response?.data?.detail || err.message);
-    }
-  }, []);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
 
   const choose = async (engine) => {
     if (!info || saving || engine === info.engine) return;
     setSaving(true);
     setError("");
     try {
-      setInfo(await freezonerSetEngine(engine));
+      onInfo(await freezonerSetEngine(engine));
     } catch (err) {
       setError(err?.response?.data?.detail || err.message);
     } finally {
@@ -651,7 +707,7 @@ function EngineToggle() {
     ? !info.claude_code_available &&
       "The `claude` CLI isn't installed or logged in. Run `claude` once in a terminal to sign in."
     : !info.api_key_set &&
-      "No ANTHROPIC_API_KEY set. Add one in Settings, or use Convinea.";
+      "No Claude API key yet. Add it in the Get started panel, or use Convinea.";
 
   const opt = (engine, Icon, title, sub, ready) => {
     const active = info.engine === engine;
@@ -833,12 +889,39 @@ function ProfileRow({
   );
 }
 
-function ProfileHeader({ profile, cvBusy, onUpload, onCvFile, onRemoveCv }) {
+function ProfileHeader({
+  profile,
+  hasProfiles,
+  loading,
+  onCreate,
+  cvBusy,
+  onUpload,
+  onCvFile,
+  onRemoveCv,
+}) {
   const [dropHover, setDropHover] = useState(false);
   if (!profile) {
+    if (loading) return null;
     return (
-      <div className="fz-section fz-section-empty">
-        Pick or create a profile on the left to start analyzing jobs.
+      <div className="fz-active-profile fz-profile-empty">
+        <div className="fz-active-profile-avatar">
+          <UserPlus size={16} />
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="fz-active-profile-name">
+            {hasProfiles ? "Pick a profile to analyze with" : "Create your freelancer profile"}
+          </div>
+          <div className="fz-active-profile-meta">
+            {hasProfiles
+              ? "Choose one on the left. Every job is scored against its skills and CV."
+              : "Your skills, rate, Upwork link and CV. Every job is scored against it, and proposals are written in your voice."}
+          </div>
+        </div>
+        {!hasProfiles && (
+          <button type="button" className="fz-cta" onClick={onCreate}>
+            <Plus size={14} /> New profile
+          </button>
+        )}
       </div>
     );
   }
@@ -912,7 +995,143 @@ function ProfileHeader({ profile, cvBusy, onUpload, onCvFile, onRemoveCv }) {
   );
 }
 
-function DropZone({ images, onAdd, onRemove, onClear }) {
+// The right-hand column before a job is analyzed: a live checklist of what
+// FreeZoner needs, with the Claude key field inline when that's what's missing.
+function GetStarted({
+  profile,
+  onCreateProfile,
+  engine,
+  engineReady,
+  onEngineSaved,
+  onUseApiKey,
+  imageCount,
+  analyzing,
+}) {
+  const isCC = engine?.engine === "claude_code";
+  const [switching, setSwitching] = useState(false);
+  const useApiKey = async () => {
+    setSwitching(true);
+    try {
+      await onUseApiKey();
+    } catch (err) {
+      console.error("[freezoner] switch engine failed", err);
+    } finally {
+      setSwitching(false);
+    }
+  };
+  const steps = [
+    {
+      key: "profile",
+      title: "Freelancer profile",
+      done: !!profile,
+      body: profile ? (
+        <>
+          Using <b>{profile.name}</b>
+          {profile.has_cv ? " with its CV." : ". Upload a CV for sharper matches."}
+        </>
+      ) : (
+        "Your skills, rate and CV. Every job is scored against it."
+      ),
+      action: !profile && (
+        <button type="button" className="fz-step-btn" onClick={onCreateProfile}>
+          <Plus size={12} /> New profile
+        </button>
+      ),
+    },
+    {
+      key: "engine",
+      title: "Analysis engine",
+      done: engineReady,
+      body: !engine
+        ? "Checking…"
+        : engineReady
+          ? isCC
+            ? "Convinea is ready (your Claude subscription, no API key)."
+            : "Claude API key is set."
+          : isCC
+            ? "Convinea needs the claude CLI installed and signed in on this computer. No CLI? Use a Claude API key instead."
+            : "Add your Claude API key below, or switch to Convinea on the left.",
+      action: engine && !engineReady && isCC && (
+        <button type="button" className="fz-step-btn" onClick={useApiKey} disabled={switching}>
+          {switching ? <Loader2 size={12} className="fz-spin" /> : <KeyRound size={12} />} Use API key
+        </button>
+      ),
+      extra: engine && !engineReady && !isCC && (
+        <div className="fz-step-key">
+          <ProviderKeyPanel provider="claude" onSaved={onEngineSaved} />
+        </div>
+      ),
+    },
+    {
+      key: "shots",
+      title: "Job screenshots",
+      done: imageCount > 0,
+      body:
+        imageCount > 0
+          ? `${imageCount} screenshot${imageCount > 1 ? "s" : ""} added.`
+          : `The job post plus every screening question. Drop them in, or paste with ${PASTE_KEY}.`,
+    },
+    {
+      key: "analyze",
+      title: "Analyze",
+      done: false,
+      active: analyzing,
+      body: "Match score, GO / MAYBE / SKIP, fit gaps, a bid suggestion and ready-to-paste screening answers.",
+    },
+    {
+      key: "proposal",
+      title: "Proposal and milestones",
+      done: false,
+      body: `Pick a tone and length; it writes and critiques the proposal and plans milestones. Jobs scoring ${AUTO_MIN_SCORE}+ get both automatically.`,
+    },
+  ];
+  const next = steps.findIndex((s) => !s.done);
+
+  return (
+    <div className="fz-section">
+      <div className="fz-section-head">
+        <div className="fz-section-title">
+          <Wand2 size={12} /> Get started
+        </div>
+        <div className="fz-section-hint">
+          {steps.filter((s) => s.done).length} of {steps.length} done
+        </div>
+      </div>
+      <ol className="fz-steps">
+        {steps.map((s, i) => (
+          <li
+            key={s.key}
+            className={
+              "fz-step" +
+              (s.done ? " is-done" : "") +
+              (i === next ? " is-next" : "")
+            }
+          >
+            <span className="fz-step-dot" aria-hidden="true">
+              {s.done ? (
+                <CheckCircle2 size={14} />
+              ) : s.active ? (
+                <Loader2 size={13} className="fz-spin" />
+              ) : (
+                i + 1
+              )}
+            </span>
+            <div className="fz-step-main">
+              <div className="fz-step-title">
+                {s.title}
+                {s.action}
+              </div>
+              <div className="fz-step-body">{s.body}</div>
+              {s.extra}
+            </div>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function DropZone({ images, onAdd, onRemove, onClear, fill }) {
   const [hover, setHover] = useState(false);
   const inputRef = useRef(null);
 
@@ -930,13 +1149,13 @@ function DropZone({ images, onAdd, onRemove, onClear }) {
   };
 
   return (
-    <div className="fz-section">
+    <div className={"fz-section" + (fill && images.length === 0 ? " fz-fill" : "")}>
       <div className="fz-section-head">
         <div className="fz-section-title">
           <ImageIcon size={12} /> Upwork job screenshots
         </div>
         <div className="fz-section-hint">
-          Add several: the post + every screening question. Drag, paste (⌘V), or click.
+          The post + every screening question. Drag, paste ({PASTE_KEY}), or click.
         </div>
       </div>
       <div className="fz-section-body" style={{ padding: images.length ? 12 : 0 }}>
@@ -1039,8 +1258,8 @@ function DropZone({ images, onAdd, onRemove, onClear }) {
               <span className="fz-hint">
                 {images.length} screenshot{images.length > 1 ? "s" : ""}
               </span>
-              <button className="fz-preview-clear" onClick={onClear}>
-                <XCircle size={14} /> Clear all
+              <button type="button" className="fz-clear-btn" onClick={onClear}>
+                <XCircle size={13} /> Clear all
               </button>
             </div>
           </div>
@@ -1062,7 +1281,7 @@ function DropZone({ images, onAdd, onRemove, onClear }) {
             <Upload size={26} />
             <div className="fz-drop-title">Drop the screenshots here</div>
             <div className="fz-drop-sub">
-              the post + every screening question · or paste (⌘V)
+              the post + every screening question · or paste ({PASTE_KEY})
             </div>
           </div>
         )}
@@ -1250,7 +1469,7 @@ function OpportunityMeter({ analysis, proposal }) {
   const { score, actions, hasProposal } = computeOpportunity(analysis, proposal);
   const tone = oppTone(score);
   return (
-    <div className="fz-section" style={{ marginBottom: 12 }}>
+    <div className="fz-section">
       <div className="fz-section-body" style={{ padding: 14 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -2330,10 +2549,66 @@ function FreeZonerStyles() {
       .fz-profile-meta-missing { color: var(--color-accent-amber); }
 
       /* Main pane */
-      .fz-main { overflow: auto; min-width: 0; }
+      .fz-main { overflow: auto; min-width: 0; container-type: inline-size; }
       .fz-main-pad {
-        padding: 24px; display: flex; flex-direction: column; gap: 16px; max-width: 980px;
+        padding: 20px 24px 28px; display: flex; flex-direction: column; gap: 16px;
+        max-width: 1680px; margin: 0 auto;
       }
+      .fz-work {
+        display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start;
+      }
+      @container (min-width: 1000px) {
+        .fz-work { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+      }
+      .fz-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+      /* Before analysis the empty drop zone grows to the checklist's height. */
+      .fz-work.is-setup { align-items: stretch; }
+      .fz-fill { flex: 1; display: flex; flex-direction: column; }
+      .fz-fill > .fz-section-body { flex: 1; display: flex; }
+      .fz-fill .fz-drop { flex: 1; height: auto; min-height: 220px; }
+      .fz-profile-empty .fz-active-profile-avatar { flex-shrink: 0; }
+      .fz-profile-empty .fz-cta { flex-shrink: 0; }
+
+      /* Get started checklist */
+      .fz-steps { list-style: none; margin: 0; padding: 6px 14px 10px; }
+      .fz-step {
+        display: flex; gap: 12px; padding: 12px 0; position: relative;
+      }
+      .fz-step + .fz-step { border-top: 1px solid var(--color-surface-300); }
+      .fz-step-dot {
+        width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
+        display: grid; place-items: center;
+        font-size: 11px; font-weight: 700;
+        background: var(--color-surface-200); color: var(--color-text-tertiary);
+        border: 1px solid var(--color-surface-300);
+      }
+      .fz-step.is-next .fz-step-dot {
+        background: var(--color-brand-500); color: #fff; border-color: transparent;
+        box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-brand-500) 18%, transparent);
+      }
+      .fz-step.is-done .fz-step-dot {
+        background: color-mix(in srgb, var(--color-accent-green) 14%, transparent);
+        color: var(--color-accent-green); border-color: transparent;
+      }
+      .fz-step-main { flex: 1; min-width: 0; padding-top: 2px; }
+      .fz-step-title {
+        font-size: 13px; font-weight: 650; color: var(--color-text-primary);
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      }
+      .fz-step.is-done .fz-step-title { color: var(--color-text-secondary); }
+      .fz-step-body {
+        font-size: 12px; line-height: 1.5; color: var(--color-text-tertiary); margin-top: 3px;
+      }
+      .fz-step-body b { color: var(--color-text-secondary); font-weight: 600; }
+      .fz-step-key { margin-top: 2px; }
+      .fz-step-btn {
+        display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+        padding: 4px 10px; border-radius: 99px; cursor: pointer;
+        font-size: 11.5px; font-weight: 600;
+        background: var(--color-brand-500); color: #fff; border: 0;
+      }
+      .fz-step-btn:hover:not(:disabled) { filter: brightness(1.08); }
+      .fz-step-btn:disabled { opacity: .6; cursor: default; }
 
       .fz-active-profile {
         display: flex; align-items: center; gap: 12px;
@@ -2411,19 +2686,16 @@ function FreeZonerStyles() {
       .fz-drop-title { font-size: 14px; font-weight: 600; color: var(--color-text-primary); }
       .fz-drop-sub { font-size: 11.5px; }
 
-      .fz-preview { padding: 14px; position: relative; }
-      .fz-preview img {
-        width: 100%; max-height: 360px; object-fit: contain;
-        border-radius: var(--radius-md); border: 1px solid var(--color-surface-300);
-        background: #000;
+      .fz-clear-btn {
+        display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+        padding: 4px 10px; border-radius: 99px; font-size: 11.5px; font-weight: 600;
+        background: transparent; color: var(--color-text-secondary);
+        border: 1px solid var(--color-surface-300);
       }
-      .fz-preview-clear {
-        position: absolute; top: 22px; right: 22px;
-        background: rgba(0,0,0,.7); border: 1px solid rgba(255,255,255,.15);
-        color: #fff; font-size: 11px; padding: 5px 9px; border-radius: 99px;
-        display: inline-flex; align-items: center; gap: 4px; cursor: pointer; backdrop-filter: blur(4px);
+      .fz-clear-btn:hover {
+        color: var(--color-accent-red); border-color: color-mix(in srgb, var(--color-accent-red) 45%, transparent);
+        background: color-mix(in srgb, var(--color-accent-red) 8%, transparent);
       }
-      .fz-preview-clear:hover { background: rgba(239,68,68,.85); border-color: rgba(239,68,68,.4); }
 
       /* CTA */
       .fz-analyze-row { display: flex; align-items: center; gap: 12px; }
@@ -2650,7 +2922,7 @@ function FreeZonerStyles() {
 
       /* High-match auto-generation note */
       .fz-auto-note {
-        margin-top: 12px; padding: 9px 13px; border-radius: 10px;
+        padding: 9px 13px; border-radius: 10px;
         background: color-mix(in srgb, var(--color-brand-500) 12%, transparent);
         border: 1px solid color-mix(in srgb, var(--color-brand-500) 35%, transparent);
         color: var(--color-text-primary); font-size: 12px; font-weight: 600;

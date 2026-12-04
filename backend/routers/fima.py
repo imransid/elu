@@ -16,7 +16,7 @@ import zipfile
 from datetime import datetime, date
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, File, Form, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, File, Form, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -35,7 +35,12 @@ from workers import fima_playbook
 
 log = logging.getLogger("eluinstnt.routers.fima")
 
-router = APIRouter(prefix="/api/fima", tags=["fima"])
+async def _use_configured_model() -> None:
+    """Point FIMA's API engine at the model chosen in Settings → AI modules."""
+    await fima_worker.refresh_api_model()
+
+
+router = APIRouter(prefix="/api/fima", tags=["fima"], dependencies=[Depends(_use_configured_model)])
 
 VALID_MODES = ("html", "prompt", "nextjs")
 VALID_ENGINES = ("api", "claude_code")

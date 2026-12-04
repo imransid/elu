@@ -2,20 +2,26 @@
  * EluInstnt — Sidebar Component
  * ===============================
  * Left navigation sidebar with:
- * - EluInstnt branding/logo
- * - Navigation links with icons
- * - Active state highlighting
- * - Bottom section with settings + stats
+ * - EluInstnt branding/logo + theme toggle
+ * - Navigation grouped into Lead generation / Outreach / AI tools
+ * - Brand-tinted active state with a sliding highlight
+ * - A "search running" card that jumps back to a live pipeline
+ * - Footer with settings + collapse to an icon-only rail (remembered)
  *
- * Inspired by Linear / Arc sidebar design.
+ * Styles live in globals.css (.side-*).
  */
 
+import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import {
   MapPin,
   BarChart3,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Mail,
+  Send,
   Settings,
   Zap,
   Users,
@@ -25,87 +31,132 @@ import {
   Mic,
   Palette,
 } from "lucide-react";
+import ThemeToggle from "./ThemeToggle.jsx";
+import { useRunningPipelines } from "../lib/useRunningPipelines.js";
 
-// Navigation items configuration
-const NAV_ITEMS = [
+// Shortcuts are Electron CommandOrControl accelerators (electron/main.js).
+const IS_MAC = /mac/i.test(navigator.platform || navigator.userAgent);
+const shortcut = (key) => (IS_MAC ? `⌘${key}` : `Ctrl ${key}`);
+
+const NAV_GROUPS = [
   {
-    id: "leads",
-    label: "Leads",
-    icon: Users,
-    path: "/leads",
-    shortcut: null,
+    id: "leadgen",
+    label: "Lead generation",
+    items: [
+      { id: "leads", label: "Leads", icon: Users, path: "/leads" },
+      { id: "new-pipeline", label: "New Pipeline", icon: MapPin, path: "/pipeline/new", shortcut: shortcut("N") },
+      { id: "stats", label: "Analytics", icon: BarChart3, path: "/stats" },
+    ],
   },
   {
-    id: "new-pipeline",
-    label: "New Pipeline",
-    icon: MapPin,
-    path: "/pipeline/new",
-    shortcut: "⌘N",
+    id: "outreach",
+    label: "Outreach",
+    items: [
+      { id: "mailer", label: "Mailer", icon: Mail, path: "/mailer" },
+      { id: "send-mail", label: "Send Mail", icon: Send, path: "/send-mail" },
+    ],
   },
   {
-    id: "stats",
-    label: "Analytics",
-    icon: BarChart3,
-    path: "/stats",
-    shortcut: null,
-  },
-  {
-    id: "mailer",
-    label: "Mailer",
-    icon: Mail,
-    path: "/mailer",
-    shortcut: null,
-  },
-  {
-    id: "quirlbot",
-    label: "QUIRLBOT",
-    icon: Sparkles,
-    path: "/quirlbot",
-    shortcut: null,
-  },
-  {
-    id: "freezoner",
-    label: "FreeZoner",
-    icon: Briefcase,
-    path: "/freezoner",
-    shortcut: null,
-  },
-  {
-    id: "fima",
-    label: "FIMA",
-    icon: Palette,
-    path: "/fima",
-    shortcut: null,
-  },
-  {
-    id: "autopp",
-    label: "AutoPP",
-    icon: Megaphone,
-    path: "/autopp",
-    shortcut: null,
-  },
-  {
-    id: "pronunciation",
-    label: "Pronunciation",
-    icon: Mic,
-    path: "/pronunciation",
-    shortcut: null,
+    id: "ai",
+    label: "AI tools",
+    items: [
+      { id: "quirlbot", label: "Quirlbot", icon: Sparkles, path: "/quirlbot" },
+      { id: "freezoner", label: "FreeZoner", icon: Briefcase, path: "/freezoner" },
+      { id: "fima", label: "FIMA", icon: Palette, path: "/fima" },
+      { id: "autopp", label: "AutoPP", icon: Megaphone, path: "/autopp" },
+      { id: "pronunciation", label: "Pronunciation", icon: Mic, path: "/pronunciation" },
+    ],
   },
 ];
 
-const BOTTOM_ITEMS = [
-  {
-    id: "settings",
-    label: "Settings",
-    icon: Settings,
-    path: "/settings",
-    shortcut: "⌘,",
-  },
-];
+const SETTINGS_ITEM = {
+  id: "settings",
+  label: "Settings",
+  icon: Settings,
+  path: "/settings",
+  shortcut: shortcut(","),
+};
+
+const COLLAPSED_KEY = "elu-sidebar-collapsed";
+
+function readCollapsed() {
+  try {
+    return localStorage.getItem(COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+const capitalize = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
+const shortPlace = (location) => (location || "").split(",")[0].trim();
+
+function NavItem({ item, active, collapsed, onClick, running = 0 }) {
+  const Icon = item.icon;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`side-item${active ? " is-active" : ""}`}
+      aria-current={active ? "page" : undefined}
+      aria-label={collapsed ? item.label : undefined}
+      title={collapsed ? item.label + (item.shortcut ? ` (${item.shortcut})` : "") : undefined}
+    >
+      {active && (
+        <motion.span
+          layoutId="side-active"
+          className="side-item-bg"
+          transition={{ type: "spring", stiffness: 520, damping: 38 }}
+        />
+      )}
+      <Icon className="side-item-icon" size={collapsed ? 18 : 16} strokeWidth={active ? 2.2 : 1.8} />
+      {!collapsed && <span className="side-item-label">{item.label}</span>}
+      {running > 0 && (
+        <span
+          className="side-running-dot animate-pulse-glow"
+          title={`${running} search${running === 1 ? "" : "es"} running`}
+        />
+      )}
+      {!collapsed && item.shortcut && <kbd className="side-kbd">{item.shortcut}</kbd>}
+    </button>
+  );
+}
+
+// Shown while a search is still scraping, so leaving the live view never
+// makes it look stopped. Click to jump back to it.
+function RunningCard({ runs, onOpen }) {
+  const first = runs[0];
+  return (
+    <button type="button" className="side-running" onClick={() => onOpen(first.id)}>
+      <span className="side-running-dot animate-pulse-glow" />
+      <span className="side-running-text">
+        <span className="side-running-title">
+          {runs.length === 1 ? "Search running" : `${runs.length} searches running`}
+          {runs.length === 1 && first.leads_scraped > 0 && (
+            <span className="side-running-count"> · {first.leads_scraped} leads</span>
+          )}
+        </span>
+        <span className="side-running-sub">
+          {capitalize(first.business_type)} · {shortPlace(first.location)}
+        </span>
+      </span>
+      <ChevronRight size={14} className="side-running-go" />
+    </button>
+  );
+}
 
 export default function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
+  const runningPipelines = useRunningPipelines();
+  const [collapsed, setCollapsed] = useState(readCollapsed);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_KEY, collapsed ? "1" : "0");
+    } catch {
+      /* storage unavailable — the choice just won't persist */
+    }
+  }, [collapsed]);
 
   // Check if a nav item is active. Any /pipeline/* route (including
   // /pipeline/:id for a running pipeline) counts as "New Pipeline".
@@ -120,205 +171,78 @@ export default function Sidebar() {
     return p.startsWith(path);
   };
 
-  return (
-    <aside className="app-sidebar">
-      {/* --- Brand Header --- */}
-      <div
-        style={{
-          padding: "8px 16px 20px",
-          borderBottom: "1px solid var(--color-surface-300)",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "10px",
-            cursor: "pointer",
-          }}
-          onClick={() => navigate("/leads")}
-          className="no-drag"
-        >
-          {/* Logo icon */}
-          <div
-            style={{
-              width: 32,
-              height: 32,
-              borderRadius: "var(--radius-md)",
-              background:
-                "linear-gradient(135deg, var(--color-brand-500), var(--color-brand-700))",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              boxShadow: "var(--shadow-glow)",
-            }}
-          >
-            <Zap size={18} color="white" strokeWidth={2.5} />
-          </div>
+  const onLivePipeline = /^\/pipeline\/\d+/.test(location.pathname);
 
-          {/* Brand name */}
-          <div>
-            <div
-              style={{
-                fontSize: "15px",
-                fontWeight: 700,
-                color: "var(--color-text-primary)",
-                letterSpacing: "-0.3px",
-              }}
-            >
-              EluInstnt
-            </div>
-            <div
-              style={{
-                fontSize: "10px",
-                color: "var(--color-text-muted)",
-                textTransform: "uppercase",
-                letterSpacing: "0.5px",
-              }}
-            >
-              Lead Engine
-            </div>
-          </div>
-        </div>
+  return (
+    <aside className={`app-sidebar${collapsed ? " is-collapsed" : ""}`}>
+      {/* --- Brand header --- */}
+      <div className="side-head">
+        <button
+          type="button"
+          className="side-brand no-drag"
+          onClick={() => navigate("/leads")}
+          title={collapsed ? "EluInstnt — Leads" : undefined}
+          aria-label="EluInstnt — go to Leads"
+        >
+          <span className="side-logo">
+            <Zap size={18} color="white" strokeWidth={2.5} />
+          </span>
+          {!collapsed && (
+            <span className="side-brand-text">
+              <span className="side-brand-name">EluInstnt</span>
+              <span className="side-brand-sub">Lead engine</span>
+            </span>
+          )}
+        </button>
+        <ThemeToggle compact={collapsed} />
       </div>
 
-      {/* --- Main Navigation --- */}
-      <nav
-        style={{
-          flex: 1,
-          padding: "12px 8px",
-          display: "flex",
-          flexDirection: "column",
-          gap: "2px",
-        }}
-      >
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = isActive(item.path);
-
-          return (
-            <motion.button
-              key={item.id}
-              onClick={() => navigate(item.path)}
-              whileTap={{ scale: 0.98 }}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "10px",
-                width: "100%",
-                padding: "8px 12px",
-                border: "none",
-                borderRadius: "var(--radius-md)",
-                cursor: "pointer",
-                fontSize: "13px",
-                fontWeight: active ? 600 : 400,
-                fontFamily: "var(--font-sans)",
-                color: active
-                  ? "var(--color-text-primary)"
-                  : "var(--color-text-secondary)",
-                background: active ? "var(--color-surface-300)" : "transparent",
-                transition: "all 0.15s ease",
-                position: "relative",
-              }}
-              onMouseEnter={(e) => {
-                if (!active)
-                  e.currentTarget.style.background = "var(--color-surface-200)";
-              }}
-              onMouseLeave={(e) => {
-                if (!active) e.currentTarget.style.background = "transparent";
-              }}
-            >
-              <Icon size={16} strokeWidth={active ? 2.2 : 1.8} />
-              <span style={{ flex: 1, textAlign: "left" }}>{item.label}</span>
-              {item.shortcut && (
-                <span
-                  style={{
-                    fontSize: "10px",
-                    color: "var(--color-text-muted)",
-                    fontFamily: "var(--font-sans)",
-                  }}
-                >
-                  {item.shortcut}
-                </span>
-              )}
-              {active && (
-                <motion.div
-                  layoutId="sidebar-indicator"
-                  style={{
-                    position: "absolute",
-                    left: 0,
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    width: 3,
-                    height: 16,
-                    borderRadius: 2,
-                    background: "var(--color-brand-500)",
-                  }}
-                  transition={{ type: "spring", stiffness: 500, damping: 30 }}
-                />
-              )}
-            </motion.button>
-          );
-        })}
+      {/* --- Navigation --- */}
+      <nav className="side-nav" aria-label="Main">
+        {NAV_GROUPS.map((group) => (
+          <div key={group.id} className="side-group" role="group" aria-label={group.label}>
+            {collapsed ? (
+              <div className="side-group-rule" aria-hidden="true" />
+            ) : (
+              <div className="side-group-label">{group.label}</div>
+            )}
+            {group.items.map((item) => (
+              <NavItem
+                key={item.id}
+                item={item}
+                active={isActive(item.path)}
+                collapsed={collapsed}
+                onClick={() => navigate(item.path)}
+                running={item.id === "new-pipeline" ? runningPipelines.length : 0}
+              />
+            ))}
+          </div>
+        ))}
       </nav>
 
-      {/* --- Bottom Section --- */}
-      <div
-        style={{
-          padding: "8px",
-          borderTop: "1px solid var(--color-surface-300)",
-        }}
-      >
-        {BOTTOM_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = isActive(item.path);
-
-          return (
-            <motion.button
-              key={item.id}
-              onClick={() => navigate(item.path)}
-              whileTap={{ scale: 0.98 }}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "10px",
-                width: "100%",
-                padding: "8px 12px",
-                border: "none",
-                borderRadius: "var(--radius-md)",
-                cursor: "pointer",
-                fontSize: "13px",
-                fontWeight: active ? 600 : 400,
-                fontFamily: "var(--font-sans)",
-                color: active
-                  ? "var(--color-text-primary)"
-                  : "var(--color-text-secondary)",
-                background: active ? "var(--color-surface-300)" : "transparent",
-                transition: "all 0.15s ease",
-              }}
-              onMouseEnter={(e) => {
-                if (!active)
-                  e.currentTarget.style.background = "var(--color-surface-200)";
-              }}
-              onMouseLeave={(e) => {
-                if (!active) e.currentTarget.style.background = "transparent";
-              }}
-            >
-              <Icon size={16} strokeWidth={active ? 2.2 : 1.8} />
-              <span style={{ flex: 1, textAlign: "left" }}>{item.label}</span>
-              {item.shortcut && (
-                <span
-                  style={{
-                    fontSize: "10px",
-                    color: "var(--color-text-muted)",
-                  }}
-                >
-                  {item.shortcut}
-                </span>
-              )}
-            </motion.button>
-          );
-        })}
+      {/* --- Footer --- */}
+      <div className="side-foot">
+        {!collapsed && runningPipelines.length > 0 && !onLivePipeline && (
+          <RunningCard runs={runningPipelines} onOpen={(id) => navigate(`/pipeline/${id}`)} />
+        )}
+        <div className="side-foot-row">
+          <NavItem
+            item={SETTINGS_ITEM}
+            active={isActive(SETTINGS_ITEM.path)}
+            collapsed={collapsed}
+            onClick={() => navigate(SETTINGS_ITEM.path)}
+          />
+          <button
+            type="button"
+            className="side-collapse"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-label={collapsed ? "Expand menu" : "Collapse menu"}
+            aria-expanded={!collapsed}
+            title={collapsed ? "Expand menu" : "Collapse menu"}
+          >
+            {collapsed ? <ChevronsRight size={16} /> : <ChevronsLeft size={16} />}
+          </button>
+        </div>
       </div>
     </aside>
   );

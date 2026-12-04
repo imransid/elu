@@ -45,6 +45,8 @@ SECRET_SETTING_KEYS = (
     "anthropic_api_key",
     "gemini_api_key",
     "google_service_account_json",
+    # Brave Search (lead discovery).
+    "brave_api_key",
     # AutoPP social connections (OAuth app secrets + access tokens).
     "linkedin_client_secret",
     "linkedin_access_token",

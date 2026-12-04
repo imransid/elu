@@ -292,6 +292,21 @@ CREATE TABLE signature_templates (
 );
 
 -- ==============================================
+-- MESSAGE TEMPLATES TABLE
+-- ==============================================
+-- Reusable outreach emails for the Send Mail screen. Subject and body may
+-- use {placeholders} (e.g. {business_name}, {city}) filled per lead at send
+-- time — see routers/send_mail.py render_for_lead().
+CREATE TABLE message_templates (
+    id          SERIAL PRIMARY KEY,
+    name        TEXT NOT NULL,
+    subject     TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ==============================================
 -- INDEXES
 -- ==============================================
 -- Speed up common queries: sorting by date,

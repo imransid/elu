@@ -23,11 +23,20 @@ const api = axios.create({
 });
 
 export async function exportLeadsXlsx({ pipelineRunId, status } = {}) {
-  const params = new URLSearchParams();
+  return downloadLeadsExport({ pipelineRunId, status, format: "xlsx" });
+}
+
+// Same columns as the .xlsx export; UTF-8 CSV that opens cleanly in Excel.
+export async function exportLeadsCsv({ pipelineRunId, status } = {}) {
+  return downloadLeadsExport({ pipelineRunId, status, format: "csv" });
+}
+
+async function downloadLeadsExport({ pipelineRunId, status, format }) {
+  const params = new URLSearchParams({ format });
   if (pipelineRunId != null)
     params.set("pipeline_run_id", String(pipelineRunId));
   if (status) params.set("status", status);
-  const qs = params.toString() ? `?${params.toString()}` : "";
+  const qs = `?${params.toString()}`;
 
   // axios baseURL doesn't help us here — we need raw fetch for the blob.
   const baseURL = api.defaults.baseURL || "";
@@ -52,7 +61,7 @@ export async function exportLeadsXlsx({ pipelineRunId, status } = {}) {
   const match = /filename="?([^"]+)"?/i.exec(cd);
   const filename = match
     ? match[1]
-    : `eluinstnt_leads_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    : `eluinstnt_leads_${new Date().toISOString().slice(0, 10)}.${format}`;
 
   // Synthetic download click — the only cross-environment way to save
   // a blob without a backend redirect. Cleanup the object URL after the
@@ -213,6 +222,13 @@ export async function testDatabase() {
 // ==============================================
 
 /** Get dashboard statistics (total leads, emails sent, reply rate, etc.) */
+// Everything the Analytics screen draws: totals, per-day activity for the
+// last `days` days, per-search contact mix, sources and quality bands.
+export async function getStatsOverview(days = 14) {
+  const { data } = await api.get("/api/stats/overview", { params: { days } });
+  return data;
+}
+
 export async function getStats() {
   const { data } = await api.get("/api/stats");
   return data;
@@ -383,9 +399,12 @@ export async function checkPronunciation({
       mime_type: mimeType,
       accent,
     },
-    { timeout: 60000 },
+    // The backend caps one analysis (retries included) at ~70s.
+    { timeout: 90000 },
   );
-  return data; // { target, heard, is_correct, score, verdict, errors[], correct_phonetic, tip }
+  // { target, accent, model, heard, syllables_heard, is_correct, score, verdict,
+  //   errors[], correct_phonetic, ipa, stress, accent_note, tip }
+  return data;
 }
 
 /** Recent attempts + progress stats (avg, best, today, improvement trend). */
@@ -933,6 +952,71 @@ export async function setActiveMailerAccount(accountId) {
   return data.active_id;
 }
 
+// --- Send Mail screen: every saved search is a lead list ---
+// Returns { lists: [{id, location, business_type, status, started_at,
+//   leads, with_email, ready, contacted}] }, newest first.
+export async function getSendMailLists() {
+  const { data } = await api.get("/api/send-mail/lists");
+  return data.lists;
+}
+
+// Delete a saved search and all its leads. Returns { ok, deleted_leads }.
+export async function deleteSendMailList(runId) {
+  const { data } = await api.delete(`/api/send-mail/lists/${runId}`);
+  return data;
+}
+
+// Leads of one list: [{id, business_name, email, valid_email, draft_id,
+//   draft_subject, status, sent_at, suppressed, ...}].
+export async function getSendMailListLeads(runId) {
+  const { data } = await api.get(`/api/send-mail/lists/${runId}/leads`);
+  return data.leads;
+}
+
+// --- Message templates (subject/body with {placeholders}) ---
+// Returns { templates: [{id, name, subject, body, updated_at}], placeholders: [{key, description}] }.
+export async function listMessageTemplates() {
+  const { data } = await api.get("/api/send-mail/templates");
+  return data;
+}
+
+export async function createMessageTemplate({ name, subject, body }) {
+  const { data } = await api.post("/api/send-mail/templates", { name, subject, body });
+  return data.template;
+}
+
+export async function updateMessageTemplate(id, { name, subject, body }) {
+  const { data } = await api.put(`/api/send-mail/templates/${id}`, { name, subject, body });
+  return data.template;
+}
+
+export async function deleteMessageTemplate(id) {
+  await api.delete(`/api/send-mail/templates/${id}`);
+}
+
+// Fill {placeholders} for one lead (leadId null = a recent lead as sample).
+// Returns { subject, body, lead: {id, business_name} }.
+export async function renderMessageTemplate({ subject, body, leadId = null }) {
+  const { data } = await api.post("/api/send-mail/templates/render", {
+    subject,
+    body,
+    lead_id: leadId,
+  });
+  return data;
+}
+
+// Send one lead's email now. emailId = the draft being sent (null = new email).
+export async function sendOneLeadEmail({ leadId, emailId = null, subject, body, accountId = 0 }) {
+  const { data } = await api.post("/api/send-mail/send-one", {
+    lead_id: leadId,
+    email_id: emailId,
+    subject,
+    body,
+    account_id: accountId,
+  });
+  return data;
+}
+
 // AI Usage dashboard — single round trip returns everything the
 // Settings UI needs (totals + per-task breakdown + recent calls).
 export async function getAiUsage() {
@@ -964,6 +1048,7 @@ export async function bulkSendStart({
   trackOpen = true,
   trackReply = true,
   fromName = "Alex",
+  accountId = 0,
 } = {}) {
   const { data } = await api.post("/api/bulk-send/start", {
     filter,
@@ -972,6 +1057,7 @@ export async function bulkSendStart({
     track_open: trackOpen,
     track_reply: trackReply,
     from_name: fromName,
+    account_id: accountId,
   });
   return data;
 }
@@ -991,8 +1077,11 @@ export async function bulkSendCancel(jobId) {
   return data;
 }
 
-export async function getTrackingDiagnostic() {
-  const { data } = await api.get("/api/tracking/diagnostic");
+// accountId: which sending account to probe (0 = .env Default).
+export async function getTrackingDiagnostic(accountId = 0) {
+  const { data } = await api.get("/api/tracking/diagnostic", {
+    params: { account_id: accountId },
+  });
   return data;
 }
 
@@ -1459,3 +1548,104 @@ export function fimaProjectDownloadUrl(projectId) {
 }
 
 export default api;
+
+// =============================================================================
+// AI CONFIGURATION — providers, per-module routing, usage (/api/ai)
+// =============================================================================
+// Keys are verified, encrypted and stored once per provider on the backend;
+// responses only ever carry masked keys.
+
+export async function getAiOverview() {
+  const { data } = await api.get("/api/ai/overview");
+  return data; // { providers: {gemini, claude, claude_code, ollama}, modules, paused }
+}
+
+export async function saveGeminiKey(apiKey) {
+  const { data } = await api.put("/api/ai/gemini/key", { api_key: apiKey });
+  return data; // { ok, verified, masked_key, detail }
+}
+
+export async function removeGeminiKey() {
+  const { data } = await api.delete("/api/ai/gemini/key");
+  return data;
+}
+
+export async function testGemini() {
+  const { data } = await api.post("/api/ai/gemini/test");
+  return data; // { ok, detail, last_ok_at }
+}
+
+export async function testGeminiAudio(model) {
+  const { data } = await api.post("/api/ai/gemini/test-audio", { model: model || null }, { timeout: 120000 });
+  return data; // { ok, model, detail, duration_ms, error }
+}
+
+export async function getGeminiModels(refresh = false) {
+  const { data } = await api.get("/api/ai/gemini/models", { params: { refresh } });
+  return data; // { fetched_at, stale, models: [{ id, display_name, text, audio, free_quota, selectable }] }
+}
+
+export async function saveGeminiConfig(patch) {
+  const { data } = await api.put("/api/ai/gemini/config", patch);
+  return data; // gemini overview
+}
+
+export async function saveClaudeKey(apiKey) {
+  const { data } = await api.put("/api/ai/claude/key", { api_key: apiKey });
+  return data;
+}
+
+export async function removeClaudeKey() {
+  const { data } = await api.delete("/api/ai/claude/key");
+  return data;
+}
+
+export async function testClaude() {
+  const { data } = await api.post("/api/ai/claude/test");
+  return data;
+}
+
+export async function getClaudeModels() {
+  const { data } = await api.get("/api/ai/claude/models");
+  return data; // { live, models: [{ id, display_name }], detail? }
+}
+
+export async function getClaudeCodeStatus(refresh = false) {
+  const { data } = await api.get("/api/ai/claude-code/status", { params: { refresh } });
+  return data;
+}
+
+export async function saveClaudeCodeConfig(patch) {
+  const { data } = await api.put("/api/ai/claude-code/config", patch);
+  return data; // fresh status
+}
+
+export async function testClaudeCode(model) {
+  const { data } = await api.post("/api/ai/claude-code/test", { model: model || null }, { timeout: 180000 });
+  return data; // { ok, reply?, error?, duration_ms }
+}
+
+export async function saveAiModule(moduleId, patch) {
+  const { data } = await api.put(`/api/ai/modules/${moduleId}`, patch);
+  return data; // the module row
+}
+
+export async function getAiUsageDashboard(days = 30) {
+  const { data } = await api.get("/api/ai/usage", { params: { days } });
+  return data;
+}
+
+export async function getAiUsageHistory(params = {}) {
+  const { data } = await api.get("/api/ai/usage/history", { params });
+  return data; // { items, next_before_id }
+}
+
+/** Human message from an AI error response (the backend sends `detail`). */
+export function aiErrorText(err, fallback = "Something went wrong.") {
+  const d = err?.response?.data;
+  if (typeof d?.detail === "string") return d.detail;
+  if (Array.isArray(d?.detail)) return d.detail.map((x) => x.msg).join("; ");
+  if (err?.code === "ECONNABORTED") return "The request timed out.";
+  if (!err?.response) return "The backend isn't reachable.";
+  return fallback;
+}

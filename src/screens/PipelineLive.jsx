@@ -264,7 +264,20 @@ export default function PipelineLive() {
             {leads.length === 0 ? (
               <tr>
                 <td colSpan={4} style={{ textAlign: 'center', padding: '40px', color: 'var(--color-text-muted)' }}>
-                  {isRunning ? 'Waiting for leads…' : isTerminal ? 'No leads' : 'Loading…'}
+                  {isRunning ? (
+                    // Scraping gathers every source before saving anything, so
+                    // "0" for a few minutes is normal — say so, or it looks stuck.
+                    <>
+                      <div style={{ color: 'var(--color-text-secondary)', fontWeight: 500 }}>
+                        Searching Google Maps, OpenStreetMap and Overture…
+                      </div>
+                      <div style={{ marginTop: 6, lineHeight: 1.6 }}>
+                        Leads appear here once collection finishes — usually a few minutes.
+                        <br />
+                        You can leave this page; the pipeline keeps running in the background.
+                      </div>
+                    </>
+                  ) : isTerminal ? 'No leads' : 'Loading…'}
                 </td>
               </tr>
             ) : leads.map((lead, idx) => (

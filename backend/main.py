@@ -24,8 +24,8 @@ from datetime import datetime, date, timedelta
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Body, UploadFile, File, Form
-from fastapi.responses import Response
+from fastapi import FastAPI, HTTPException, Body, UploadFile, File, Form, Request
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -60,6 +60,13 @@ from routers import crm as crm_router
 from routers import pronunciation as pronunciation_router
 from routers import deliverability as deliverability_router
 from routers import fima as fima_router
+from routers import send_mail as send_mail_router
+from routers import ai_settings as ai_settings_router
+from workers import ai_core
+from workers.ai_core import AIError
+import security  # noqa: E402 — secret masking/encryption for settings
+
+_ai_log = logging.getLogger("eluinstnt.ai")
 from workers.quirlbot_prompt import (
     DEFAULT_PLAYBOOK,
     HUMANFORGE_SYSTEM,
@@ -87,8 +94,15 @@ async def lifespan(app: FastAPI):
     Runs on app startup and shutdown.
     - Startup: connect to database
     - Shutdown: close database pool
+
+    ELU_TEST_INSTANCE=1 starts a request-only copy (for testing next to the
+    real app on another port): it applies migrations but leaves running
+    pipelines alone and doesn't start the schedulers, which would otherwise
+    double-send follow-ups and posts.
     """
     print("[EluInstnt] 🚀 Starting backend...")
+    test_instance = os.getenv("ELU_TEST_INSTANCE") == "1"
+    schedulers_started = False
 
     # --- STARTUP ---
     try:
@@ -97,19 +111,39 @@ async def lifespan(app: FastAPI):
         # columns added in later versions are always present, even on
         # installs that were initialized before those features existed.
         await db_migrations.run()
+        # Pipelines run as in-process tasks, so a run still marked 'running'
+        # at startup was killed by a restart/crash. Close it out — otherwise
+        # the UI shows it as live forever.
+        if not test_instance:
+            try:
+                await execute(
+                    """
+                    UPDATE pipeline_runs
+                    SET status = 'failed', finished_at = NOW(),
+                        error_message = COALESCE(error_message,
+                            'Interrupted: the app was closed or restarted while this pipeline was running.')
+                    WHERE status = 'running'
+                    """
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[EluInstnt] Could not close interrupted pipelines: {e}")
         # Encrypt any API keys still stored as plaintext (one-time, idempotent).
         import security
         await security.migrate_plaintext_secrets()
-        # Start the IMAP reply-tracker loop. It self-disables cleanly if
-        # SMTP/IMAP credentials are missing, so this is always safe.
-        reply_tracker.start()
-        # Follow-up sequence scheduler. Sends multi-touch follow-ups on a
-        # cadence and auto-stops when a lead replies. Self-disables cleanly
-        # when followups_enabled=false or SMTP isn't configured.
-        followup_sequences.start()
-        # AutoPP daily post scheduler. Self-disables cleanly when
-        # autopp_enabled=false or required keys are missing, so always safe.
-        autopp_scheduler.start()
+        if test_instance:
+            print("[EluInstnt] Test instance: schedulers and pipeline cleanup are OFF.")
+        else:
+            # Start the IMAP reply-tracker loop. It self-disables cleanly if
+            # SMTP/IMAP credentials are missing, so this is always safe.
+            reply_tracker.start()
+            # Follow-up sequence scheduler. Sends multi-touch follow-ups on a
+            # cadence and auto-stops when a lead replies. Self-disables cleanly
+            # when followups_enabled=false or SMTP isn't configured.
+            followup_sequences.start()
+            # AutoPP daily post scheduler. Self-disables cleanly when
+            # autopp_enabled=false or required keys are missing, so always safe.
+            autopp_scheduler.start()
+            schedulers_started = True
         print("[EluInstnt] ✓ Backend ready on http://localhost:8000")
     except Exception as e:
         print(f"[EluInstnt] ✗ Startup failed: {e}")
@@ -119,9 +153,10 @@ async def lifespan(app: FastAPI):
 
     # --- SHUTDOWN ---
     print("[EluInstnt] Shutting down...")
-    reply_tracker.stop()
-    followup_sequences.stop()
-    autopp_scheduler.stop()
+    if schedulers_started:
+        reply_tracker.stop()
+        followup_sequences.stop()
+        autopp_scheduler.stop()
     # Cancel any pipeline workers that are still in-flight so their
     # asyncio tasks exit cleanly before we close the DB pool.
     task_registry.cancel_all()
@@ -147,7 +182,52 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],           # Allow all HTTP methods
     allow_headers=["*"],           # Allow all headers
+    # Let the UI read download filenames (exports are cross-origin: Vite/file:// → :8000).
+    expose_headers=["Content-Disposition"],
 )
+
+# Tag AI calls with the module that made them (FreeZoner, FIMA, Pronunciation…)
+# so the AI Usage dashboard can break usage down per module. Pure ASGI so the
+# context variable reaches the endpoint and any task it spawns.
+_AI_MODULE_PREFIXES = (
+    ("/api/freezoner", "freezoner"),
+    ("/api/fima", "fima"),
+    ("/api/pronunciation", "pronunciation"),
+    ("/api/autopp", "autopp_writer"),
+    ("/api/quirlbot", "quirlbot"),
+    ("/api/crm", "sheet_mapper"),
+)
+
+
+class _AIModuleContext:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            for prefix, name in _AI_MODULE_PREFIXES:
+                if path.startswith(prefix):
+                    token = ai_core.current_module.set(name)
+                    try:
+                        return await self.app(scope, receive, send)
+                    finally:
+                        ai_core.current_module.reset(token)
+        return await self.app(scope, receive, send)
+
+
+app.add_middleware(_AIModuleContext)
+
+
+@app.exception_handler(AIError)
+async def _ai_error_handler(request: Request, exc: AIError):
+    """Every classified AI failure reaches the UI with a message that says what
+    to do, plus a machine-readable code (and retry time when there is one)."""
+    _ai_log.warning("[ai] %s %s -> %s", request.method, request.url.path, exc.log_line())
+    headers = {"Retry-After": str(int(exc.retry_after))} if exc.retry_after else None
+    return JSONResponse(status_code=exc.http_status, content={"detail": exc.message, **exc.to_dict()},
+                        headers=headers)
+
 
 # Feature routers — kept out of this (~2,500-line) module. AutoPP owns
 # everything under /api/autopp.
@@ -158,6 +238,8 @@ app.include_router(crm_router.router)
 app.include_router(pronunciation_router.router)
 app.include_router(deliverability_router.router)
 app.include_router(fima_router.router)
+app.include_router(send_mail_router.router)
+app.include_router(ai_settings_router.router)
 
 
 # ==============================================
@@ -168,15 +250,20 @@ app.include_router(fima_router.router)
 async def export_leads(
     pipeline_run_id: int | None = None,
     status: str | None = None,
+    format: str = "xlsx",
 ):
-    """Stream an .xlsx download of all (or filtered) leads.
+    """Stream an .xlsx (default) or .csv download of all (or filtered) leads.
 
     Query params:
         pipeline_run_id: Limit to one pipeline run.
         status:          Limit to leads whose latest email has this status.
+        format:          "xlsx" or "csv".
     """
+    if format not in ("xlsx", "csv"):
+        raise HTTPException(status_code=400, detail="format must be 'xlsx' or 'csv'")
+    exporter = leads_io.export_leads_to_csv if format == "csv" else leads_io.export_leads_to_xlsx
     try:
-        blob = await leads_io.export_leads_to_xlsx(
+        blob = await exporter(
             pipeline_run_id=pipeline_run_id,
             status_filter=status,
         )
@@ -186,13 +273,27 @@ async def export_leads(
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"Export failed: {e}")
 
-    # Filename includes today's date so users can keep multiple snapshots.
-    filename = f"eluinstnt_leads_{date.today().isoformat()}.xlsx"
+    # Filename includes today's date so users can keep multiple snapshots;
+    # a single list is named after its search ("bakery_bangladesh_…").
+    stem = "eluinstnt_leads"
+    if pipeline_run_id is not None:
+        run = await fetch_one(
+            "SELECT business_type, location FROM pipeline_runs WHERE id = $1",
+            pipeline_run_id,
+        )
+        if run:
+            slug = re.sub(
+                r"[^a-z0-9]+", "-", f"{run['business_type']} {run['location']}".lower()
+            ).strip("-")
+            stem = slug or f"list_{pipeline_run_id}"
+    filename = f"{stem}_{date.today().isoformat()}.{format}"
 
     return Response(
         content=blob,
         media_type=(
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "text/csv; charset=utf-8"
+            if format == "csv"
+            else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ),
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -424,6 +525,134 @@ async def get_weekly_stats():
         raise HTTPException(status_code=500, detail=f"Failed to fetch weekly stats: {str(e)}")
 
 
+@app.get("/api/stats/overview")
+async def get_stats_overview(days: int = 14):
+    """Everything the Analytics screen draws, in one round-trip.
+
+    * totals   — lead-level counts. Funnel stages (emailed / opened / replied)
+                 count LEADS, not email rows, so each stage is a subset of the
+                 one before it.
+    * daily    — leads found + emails sent per day for the last ``days`` days.
+    * searches — per pipeline run: how many leads have an email, only a
+                 phone/WhatsApp, or neither.
+    * sources  — leads found by each source (a lead merged from two sources,
+                 e.g. "google_maps+overture", counts for both).
+    * quality  — leads per realness band.
+    """
+    days = max(7, min(int(days), 90))
+    has = lambda col: f"COALESCE(TRIM(l.{col}), '') <> ''"  # noqa: E731
+    stage = lambda statuses: (  # noqa: E731
+        "EXISTS (SELECT 1 FROM emails e WHERE e.lead_id = l.id "
+        f"AND e.status IN ({statuses}))"
+    )
+    try:
+        totals = await fetch_one(
+            f"""
+            SELECT
+                COUNT(*)::int AS leads,
+                COUNT(*) FILTER (
+                    WHERE l.created_at >= CURRENT_DATE - ($1::int - 1)
+                )::int AS leads_in_range,
+                COUNT(*) FILTER (WHERE {has('email')})::int AS with_email,
+                COUNT(*) FILTER (WHERE {has('phone')})::int AS with_phone,
+                COUNT(*) FILTER (WHERE {has('website')})::int AS with_website,
+                COUNT(*) FILTER (WHERE {has('whatsapp')})::int AS with_whatsapp,
+                COUNT(*) FILTER (
+                    WHERE {has('email')} OR {has('phone')} OR {has('whatsapp')}
+                )::int AS reachable,
+                COUNT(*) FILTER (
+                    WHERE {has('email')} AND {stage("'draft'")}
+                )::int AS drafts_ready,
+                COUNT(*) FILTER (
+                    WHERE {stage("'sent','opened','replied','bounced'")}
+                )::int AS emailed,
+                COUNT(*) FILTER (WHERE {stage("'opened','replied'")})::int AS opened,
+                COUNT(*) FILTER (WHERE {stage("'replied'")})::int AS replied
+            FROM leads l
+            """,
+            days,
+        )
+        sent_today = await fetch_one(
+            "SELECT COUNT(*)::int AS n FROM emails "
+            "WHERE sent_at::date = CURRENT_DATE "
+            "AND status IN ('sent','opened','replied','bounced')"
+        )
+        daily = await fetch_all(
+            """
+            SELECT d.day,
+                   (SELECT COUNT(*) FROM leads
+                     WHERE created_at::date = d.day)::int AS leads,
+                   (SELECT COUNT(*) FROM emails
+                     WHERE sent_at::date = d.day
+                       AND status IN ('sent','opened','replied','bounced'))::int AS sent
+            FROM (
+                SELECT generate_series(
+                    CURRENT_DATE - ($1::int - 1), CURRENT_DATE, INTERVAL '1 day'
+                )::date AS day
+            ) d
+            ORDER BY d.day
+            """,
+            days,
+        )
+        searches = await fetch_all(
+            f"""
+            SELECT r.id, r.business_type, r.location, r.status, r.started_at,
+                   COUNT(l.id)::int AS leads,
+                   COUNT(l.id) FILTER (WHERE {has('email')})::int AS with_email,
+                   COUNT(l.id) FILTER (
+                       WHERE NOT {has('email')} AND ({has('phone')} OR {has('whatsapp')})
+                   )::int AS phone_only,
+                   COUNT(l.id) FILTER (
+                       WHERE NOT {has('email')} AND NOT {has('phone')} AND NOT {has('whatsapp')}
+                   )::int AS no_contact
+            FROM pipeline_runs r
+            LEFT JOIN leads l ON l.pipeline_run_id = r.id
+            GROUP BY r.id
+            ORDER BY r.started_at DESC
+            LIMIT 12
+            """
+        )
+        sources = await fetch_all(
+            """
+            SELECT src AS source, COUNT(*)::int AS leads
+            FROM leads l,
+                 unnest(string_to_array(COALESCE(NULLIF(l.source, ''), 'unknown'), '+')) AS src
+            GROUP BY src
+            ORDER BY leads DESC
+            """
+        )
+        quality = await fetch_all(
+            """
+            SELECT CASE
+                     WHEN realness_score IS NULL THEN 'unscored'
+                     WHEN realness_score >= 70 THEN 'strong'
+                     WHEN realness_score >= 45 THEN 'likely'
+                     WHEN realness_score >= 25 THEN 'weak'
+                     ELSE 'suspect'
+                   END AS band,
+                   COUNT(*)::int AS leads
+            FROM leads
+            GROUP BY 1
+            """
+        )
+        return {
+            "days": days,
+            "totals": {**totals, "sent_today": sent_today["n"]},
+            "daily": [
+                {"day": r["day"].isoformat(), "leads": r["leads"], "sent": r["sent"]}
+                for r in daily
+            ],
+            "searches": [
+                {**r, "started_at": r["started_at"].isoformat() if r["started_at"] else None}
+                for r in searches
+            ],
+            "sources": sources,
+            "quality": quality,
+        }
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Failed to build analytics: {e}")
+
+
 @app.get("/api/stats")
 async def get_stats():
     """
@@ -541,7 +770,8 @@ async def get_leads(
 
         if search:
             conditions.append(
-                f"(l.business_name ILIKE ${param_idx} OR l.email ILIKE ${param_idx} OR l.name ILIKE ${param_idx})"
+                f"(l.business_name ILIKE ${param_idx} OR l.email ILIKE ${param_idx} "
+                f"OR l.name ILIKE ${param_idx} OR l.phone ILIKE ${param_idx})"
             )
             params.append(f"%{search}%")
             param_idx += 1
@@ -797,7 +1027,9 @@ async def delete_lead(lead_id: int):
 @app.post("/api/leads/cleanup-empty")
 async def cleanup_empty_leads():
     """
-    Delete every lead whose `website` AND `email` are both NULL/blank.
+    Delete every lead with no way to reach it: `website`, `email`, `phone`
+    and `whatsapp` all NULL/blank. A phone-only lead is kept — the same
+    rule the pipeline's own contactless prune uses.
 
     Background:
         After we added a post-scrape filter to the pipeline (workers/
@@ -822,8 +1054,10 @@ async def cleanup_empty_leads():
                     """
                     SELECT id, pipeline_run_id
                       FROM leads
-                     WHERE (website IS NULL OR TRIM(website) = '')
-                       AND (email   IS NULL OR TRIM(email)   = '')
+                     WHERE (website  IS NULL OR TRIM(website)  = '')
+                       AND (email    IS NULL OR TRIM(email)    = '')
+                       AND (phone    IS NULL OR TRIM(phone)    = '')
+                       AND (whatsapp IS NULL OR TRIM(whatsapp) = '')
                     """
                 )
                 if not victims:
@@ -1274,6 +1508,9 @@ class BulkSendFilter(BaseModel):
     country: Optional[str] = None
     business_type: Optional[str] = None
     search: Optional[str] = None
+    pipeline_run_id: Optional[int] = None   # one saved search list (Send Mail screen)
+    lead_ids: Optional[list[int]] = None    # an explicit selection of leads
+    template_id: Optional[int] = None       # send this saved template instead of each lead's draft
 
 
 class BulkSendStartBody(BaseModel):
@@ -1283,42 +1520,40 @@ class BulkSendStartBody(BaseModel):
     track_open: bool = True
     track_reply: bool = True
     from_name: Optional[str] = None  # None -> config.COMPANY_SENDER_NAME (matches the signature)
+    account_id: int = 0              # 0 -> .env Default, else email_accounts.id
 
 
 @app.post("/api/bulk-send/preview")
 async def bulk_send_preview(body: BulkSendFilter):
     """Audience breakdown for the Bulk Send modal."""
-    return await bulk_status_sender.build_audience_preview(
-        status=body.status,
-        country=body.country,
-        business_type=body.business_type,
-        search=body.search,
-    )
+    return await bulk_status_sender.build_audience_preview(**body.model_dump())
 
 
 @app.post("/api/bulk-send/start")
 async def bulk_send_start(body: BulkSendStartBody):
     """Spawn a status-aware bulk send. Returns the job_id immediately."""
-    if not sender_worker.is_configured():
+    try:
+        await email_accounts.resolve_smtp_cfg(body.account_id)
+    except sender_worker.SenderNotConfigured:
         raise HTTPException(
             status_code=400,
             detail=(
                 "SMTP credentials not configured. Set GMAIL_EMAIL and "
-                "GMAIL_APP_PASSWORD in .env to enable bulk send."
+                "GMAIL_APP_PASSWORD in .env, or add an SMTP account, to enable bulk send."
             ),
         )
-    preview = await bulk_status_sender.build_audience_preview(
-        status=body.filter.status,
-        country=body.filter.country,
-        business_type=body.filter.business_type,
-        search=body.filter.search,
-    )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    preview = await bulk_status_sender.build_audience_preview(**body.filter.model_dump())
     if preview["drafts_ready"] == 0:
         raise HTTPException(
             status_code=400,
             detail=(
                 "Nothing to send. The current filter has no draft emails "
                 "with valid recipient addresses."
+                if not body.filter.template_id
+                else "Nothing to send. No lead in this selection has a valid "
+                "address and hasn't been emailed yet."
             ),
         )
     job = bulk_status_sender.spawn_bulk_status_send(
@@ -1328,6 +1563,7 @@ async def bulk_send_start(body: BulkSendStartBody):
         track_open=body.track_open,
         track_reply=body.track_reply,
         from_name=body.from_name,
+        account_id=body.account_id,
     )
     return {"job_id": job.id, "preview": preview}
 
@@ -1354,9 +1590,9 @@ async def bulk_send_cancel(job_id: str):
 
 
 @app.get("/api/tracking/diagnostic")
-async def get_tracking_diagnostic():
-    """Probe SMTP / pixel / IMAP in parallel."""
-    return await tracking_diagnostic.run_full_diagnostic()
+async def get_tracking_diagnostic(account_id: int = 0):
+    """Probe SMTP / pixel / IMAP in parallel for a sending account (0 = .env)."""
+    return await tracking_diagnostic.run_full_diagnostic(account_id)
 
 
 @app.post("/api/tracking/repair")
@@ -1435,9 +1671,18 @@ async def get_settings():
     """Get all app settings."""
     try:
         rows = await fetch_all("SELECT key, value FROM settings ORDER BY key")
-        # Convert to a simple key-value dict
-        settings = {row["key"]: row["value"] for row in rows}
-        return {"settings": settings}
+        # Convert to a simple key-value dict. Secrets (API keys, tokens) are
+        # never sent to the UI — only a masked hint so it can show "saved".
+        settings = {}
+        secrets_masked = {}
+        for row in rows:
+            if row["key"] in security.SECRET_SETTING_KEYS:
+                plain = security.decrypt_secret(row["value"]) if row["value"] else None
+                secrets_masked[row["key"]] = ai_core.mask_key(plain) if plain else None
+                settings[row["key"]] = ""
+            else:
+                settings[row["key"]] = row["value"]
+        return {"settings": settings, "secrets_masked": secrets_masked}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1524,6 +1769,15 @@ class QuirlbotRewriteBody(BaseModel):
     text: str = Field(..., min_length=1, max_length=100_000)
 
 
+async def _raise_quirlbot_error(task: str) -> None:
+    """When Quirlbot runs on a cloud provider, surface that provider's real
+    error. (Ollama keeps its detailed pulled-models diagnosis below.)"""
+    cfg = await llm_client.get_task_config(task)
+    err = llm_client.last_error()
+    if cfg["provider"] != "ollama" and err is not None:
+        raise err
+
+
 @app.post("/api/quirlbot/rewrite")
 async def quirlbot_rewrite(body: QuirlbotRewriteBody):
     """Rewrite draft text using the current playbook and local Ollama."""
@@ -1535,18 +1789,19 @@ async def quirlbot_rewrite(body: QuirlbotRewriteBody):
         raise HTTPException(status_code=400, detail="intensity must be one of: Light, Medium, Heavy")
 
     playbook = await _load_playbook()
-    ollama_model = await _read_ollama_model()
 
     prompt = build_rewrite_prompt(body.language, tone, intensity, body.text, playbook)
-    result = await ollama_client.generate(
+    result = await llm_client.generate(
+        "quirlbot_humanizer",
         prompt,
         system=HUMANFORGE_SYSTEM,
-        model=ollama_model,
         temperature=0.62,
         timeout=120.0,
     )
     if not result:
+        await _raise_quirlbot_error("quirlbot_humanizer")
         pulled = await ollama_client.list_models(force=True)
+        ollama_model = await _read_ollama_model()
         if not await ollama_client.is_available(force=True):
             detail = "Ollama is not running. Start it with `ollama serve` and try again."
         elif not pulled:
@@ -1685,14 +1940,15 @@ async def run_research_cycle(body: ResearchCycleBody):
         model=ollama_model,
     )
 
-    text = await ollama_client.generate(
+    text = await llm_client.generate(
+        "quirlbot_research",
         prompt,
         system=HUMANFORGE_SYSTEM,
-        model=ollama_model,
         temperature=0.5,
         timeout=180.0,
     )
     if not text:
+        await _raise_quirlbot_error("quirlbot_research")
         pulled = await ollama_client.list_models(force=True)
         if not await ollama_client.is_available(force=True):
             detail = "Ollama is not running. Start it with `ollama serve` and try again."
@@ -1738,6 +1994,13 @@ async def update_setting(key: str, body: dict):
         value = body.get("value")
         if value is None:
             raise HTTPException(status_code=400, detail="Missing 'value' in request body")
+        if len(key) > 120 or not re.match(r"^[A-Za-z0-9_.\-]+$", key):
+            raise HTTPException(status_code=400, detail="Invalid setting key.")
+        if key in security.SECRET_SETTING_KEYS:
+            # Secrets are always stored encrypted, whatever endpoint writes them.
+            if not isinstance(value, str):
+                raise HTTPException(status_code=400, detail="Secret values must be text.")
+            value = security.encrypt_secret(value.strip()) if value.strip() else ""
 
         # Upsert: insert if not exists, update if exists
         # The jsonb codec on the pool handles encoding `value` directly.
@@ -1750,6 +2013,8 @@ async def update_setting(key: str, body: dict):
             value,
         )
 
+        if key in security.SECRET_SETTING_KEYS:
+            return {"status": "updated", "key": key, "value": "", "masked": ai_core.mask_key(body.get("value")) or None}
         return {"status": "updated", "key": key, "value": value}
     except HTTPException:
         raise

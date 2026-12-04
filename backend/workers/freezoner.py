@@ -421,18 +421,39 @@ def _detect_media_type(image_bytes: bytes) -> str:
     return "image/png"
 
 
-def _api_key() -> Optional[str]:
-    return (os.getenv("ANTHROPIC_API_KEY") or "").strip() or None
+async def _api_key() -> Optional[str]:
+    """The app-wide Anthropic key: the encrypted one saved in Settings, else
+    ANTHROPIC_API_KEY from .env (same resolution as every other module)."""
+    from workers import claude_client
+    return await claude_client.resolve_api_key()
+
+
+async def vision_models() -> list[str]:
+    """Models to try for the API engine: the one picked in Settings → AI
+    modules (freezoner_claude_model), then the built-in primary/fallback."""
+    chosen = None
+    try:
+        from db.connection import fetch_one
+        row = await fetch_one("SELECT value FROM settings WHERE key = 'freezoner_claude_model'")
+        val = (row or {}).get("value") if row else None
+        chosen = val.strip() if isinstance(val, str) and val.strip() else None
+    except Exception:  # noqa: BLE001
+        chosen = None
+    out: list[str] = []
+    for m in (chosen, PRIMARY_VISION_MODEL, FALLBACK_VISION_MODEL):
+        if m and m not in out:
+            out.append(m)
+    return out
 
 
 async def _check_preflight() -> Optional[str]:
     """Return an error string if Claude is unreachable for any
     configuration reason. None means we're clear to call."""
-    if not _api_key():
+    if not await _api_key():
         return (
-            "ANTHROPIC_API_KEY is not set in .env. "
-            "Get a key at https://console.anthropic.com/settings/keys, "
-            "then add this line to .env: ANTHROPIC_API_KEY=sk-ant-..."
+            "No Anthropic API key is set. Add one in Settings → AI configuration → "
+            "Anthropic API (stored encrypted and shared by every module), or switch "
+            "the engine to Convinea."
         )
     try:
         import anthropic  # noqa: F401
@@ -483,7 +504,7 @@ async def _claude_vision_call(
         return CallResult(error=pre)
 
     import anthropic
-    api_key = _api_key()
+    api_key = await _api_key()
 
     sys_prompt = system
     if expect_json:
@@ -510,7 +531,7 @@ async def _claude_vision_call(
     client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout)
 
     last_error: Optional[str] = None
-    models_to_try = [PRIMARY_VISION_MODEL, FALLBACK_VISION_MODEL]
+    models_to_try = await vision_models()
 
     create_kwargs: dict = {}
     if tools:
@@ -2133,11 +2154,11 @@ async def _claude_text_call(
         return CallResult(error=pre)
 
     import anthropic
-    api_key = _api_key()
+    api_key = await _api_key()
     client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout)
 
     last_error: Optional[str] = None
-    for model in (PRIMARY_VISION_MODEL, FALLBACK_VISION_MODEL):
+    for model in await vision_models():
         try:
             msg = await client.messages.create(
                 model=model,
@@ -2185,7 +2206,7 @@ async def diagnose() -> dict:
     out = {"checks": [], "ok": False}
 
     # 1. API key present?
-    key = _api_key()
+    key = await _api_key()
     if not key:
         out["checks"].append({
             "name": "ANTHROPIC_API_KEY",
@@ -2194,7 +2215,7 @@ async def diagnose() -> dict:
         })
         return out
     out["checks"].append({"name": "ANTHROPIC_API_KEY", "ok": True,
-                          "message": f"Set ({len(key)} chars, starts {key[:7]}…)"})
+                          "message": f"Set ({len(key)} chars, ending …{key[-4:]})"})
 
     # 2. SDK installed?
     try:

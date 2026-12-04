@@ -26,6 +26,7 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from email.message import EmailMessage
+from email.utils import formatdate
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -136,6 +137,7 @@ def build_message(
     msg["From"] = sender
     msg["To"] = to
     msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)  # required by RFC 5322; spam filters check it
     if reply_to:
         msg["Reply-To"] = reply_to
     if message_id:
@@ -184,6 +186,7 @@ async def send_email(
     references: Optional[str] = None,
     track_open: bool = True,
     plaintext_only: Optional[bool] = None,
+    cfg: Optional[dict] = None,
 ) -> SendResult:
     """
     Send a single email via Gmail SMTP. Returns the Message-ID used and, when open
@@ -202,8 +205,11 @@ async def send_email(
     ``plaintext_only`` — send a single-part text/plain email (no HTML). Defaults to
     "on whenever we aren't shipping a pixel", so a non-tracked cold email goes out as
     a clean plaintext note instead of a multipart/HTML blast. Pass True/False to force.
+
+    ``cfg`` — SMTP settings for a specific account (from
+    ``email_accounts.resolve_smtp_cfg``). Defaults to the .env account.
     """
-    cfg = _cfg()
+    cfg = cfg or _cfg()
 
     # Only track opens / emit one-click unsubscribe when the base is a real https
     # endpoint. Otherwise a hidden pixel + an invalid (http) List-Unsubscribe-Post
@@ -266,11 +272,14 @@ async def send_email(
         plaintext_only=plaintext_only,
     )
 
+    # Implicit TLS (port 465) accounts connect encrypted; everything else STARTTLS.
+    use_ssl = bool(cfg.get("use_ssl"))
     await aiosmtplib.send(
         msg,
         hostname=cfg["host"],
         port=cfg["port"],
-        start_tls=True,
+        use_tls=use_ssl,
+        start_tls=not use_ssl,
         username=cfg["email"],
         password=cfg["password"],
         timeout=30.0,

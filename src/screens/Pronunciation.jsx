@@ -33,6 +33,10 @@ import {
   checkPronunciation,
   getPronunciationHistory,
 } from "../api/client.js";
+import { useNavigate } from "react-router-dom";
+import ProviderKeyPanel from "../components/ProviderKeyPanel.jsx";
+import { aiErrorText } from "../api/client.js";
+import Segmented from "../components/Segmented.jsx";
 
 const MAX_SECONDS = 8; // auto-stop so clips stay short and cheap
 const TARGET_RATE = 16000; // 16kHz mono is plenty for speech
@@ -161,13 +165,18 @@ export default function Pronunciation() {
     }
   }, []);
 
+  // Re-run after a Gemini key is saved so the coach turns on without a reload.
+  const loadStatus = useCallback(async () => {
+    try {
+      setStatus(await getPronunciationStatus());
+    } catch {
+      setStatus({ ready: false, unreachable: true, detail: "The backend isn't reachable." });
+    }
+  }, []);
+
   useEffect(() => {
     (async () => {
-      try {
-        setStatus(await getPronunciationStatus());
-      } catch {
-        setStatus({ ready: false, detail: "Backend not reachable." });
-      }
+      await loadStatus();
       try {
         const w = await getPronunciationWords();
         setWords(w.words || []);
@@ -310,31 +319,29 @@ export default function Pronunciation() {
       setResult(res);
       loadHistory();
     } catch (e) {
-      setError(e?.response?.data?.detail || "Could not analyze that clip. Try again.");
+      const d = e?.response?.data || {};
+      setError({
+        text: aiErrorText(e, "Could not analyze that clip. Try again."),
+        code: d.code,
+        retryAfter: d.retry_after,
+      });
     }
     setBusy(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [custom, target, accent]);
 
   const activeTarget = (custom.trim() || target).trim();
+  const notReady = Boolean(status && !status.ready);
+  const canRecord = !busy && Boolean(activeTarget) && !notReady;
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
-      style={{ padding: "28px", maxWidth: "760px", margin: "0 auto" }}
+      style={{ height: "100%", overflow: "auto", padding: "24px", display: "flex", flexDirection: "column", gap: "16px" }}
     >
       {/* Header */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          marginBottom: "18px",
-          flexWrap: "wrap",
-          gap: "12px",
-        }}
-      >
+      <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" }}>
         <div>
           <h1
             style={{
@@ -344,338 +351,428 @@ export default function Pronunciation() {
               display: "flex",
               alignItems: "center",
               gap: "10px",
+              letterSpacing: "-0.3px",
             }}
           >
-            <Sparkles size={20} color="var(--color-brand-500, #a855f7)" />
+            <Mic size={20} color="var(--color-brand-500)" />
             Pronunciation Coach
           </h1>
-          <p style={{ fontSize: "13px", color: "var(--color-text-muted)", marginTop: "4px" }}>
-            Pick a word, hear it, then say it. Your AI coach tells you exactly how to fix it.
+          <p style={{ fontSize: "13px", color: "var(--color-text-tertiary)", marginTop: "2px" }}>
+            Pick a word, hear it, then say it. Your AI coach scores you and shows how to fix each sound.
           </p>
         </div>
-
-        {/* Accent toggle */}
-        <div style={{ display: "flex", gap: "6px" }}>
-          {["American", "British"].map((a) => (
-            <button
-              key={a}
-              className="btn"
-              onClick={() => setAccent(a)}
-              style={{
-                fontSize: "12px",
-                padding: "6px 12px",
-                background:
-                  accent === a ? "var(--color-brand-500, #a855f7)" : "transparent",
-                color: accent === a ? "#fff" : "var(--color-text-secondary)",
-                border: "1px solid var(--color-surface-300)",
-              }}
-            >
-              {a}
-            </button>
-          ))}
-        </div>
+        <Segmented
+          ariaLabel="Accent"
+          value={accent}
+          onChange={setAccent}
+          options={["American", "British"].map((a) => ({ value: a, label: a }))}
+        />
       </div>
 
-      {/* Mode switch */}
-      <div style={{ display: "flex", gap: "6px", marginBottom: "16px" }}>
-        <button
-          className="btn"
-          onClick={() => setMode("free")}
-          style={{
-            flex: 1,
-            fontSize: "13px",
-            padding: "8px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "6px",
-            background: mode === "free" ? "var(--color-brand-500, #a855f7)" : "transparent",
-            color: mode === "free" ? "#fff" : "var(--color-text-secondary)",
-            border: "1px solid var(--color-surface-300)",
-          }}
-        >
-          <Mic size={15} /> Free practice
-        </button>
-        <button
-          className="btn"
-          onClick={enterRepeatMode}
-          style={{
-            flex: 1,
-            fontSize: "13px",
-            padding: "8px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "6px",
-            background: mode === "repeat" ? "var(--color-brand-500, #a855f7)" : "transparent",
-            color: mode === "repeat" ? "#fff" : "var(--color-text-secondary)",
-            border: "1px solid var(--color-surface-300)",
-          }}
-        >
-          <Repeat size={15} /> Repeat after me
-        </button>
-      </div>
-
-      {/* Not-ready banner */}
-      {status && !status.ready && (
+      {/* Not ready: set the Gemini key right here instead of hunting in Settings. */}
+      {notReady && (
         <div
           className="glass-card"
           style={{
-            borderLeft: "3px solid #eab308",
-            background: "rgba(234,179,8,0.08)",
-            marginBottom: "16px",
             display: "flex",
-            gap: "10px",
-            alignItems: "flex-start",
+            gap: "12px",
+            borderColor: "rgba(245, 158, 11, 0.35)",
+            background: "rgba(245, 158, 11, 0.06)",
           }}
         >
-          <AlertCircle size={18} color="#eab308" style={{ marginTop: "1px" }} />
-          <div style={{ fontSize: "13px", color: "var(--color-text-secondary)" }}>
-            {status.detail} The coach needs to <em>hear</em> your voice, which uses
-            Google Gemini. Add a Gemini API key in <strong>Settings</strong> to enable it.
-          </div>
-        </div>
-      )}
-
-      {/* Target card */}
-      <div className="glass-card" style={{ marginBottom: "16px" }}>
-        <div style={{ fontSize: "11px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-muted)", marginBottom: "6px" }}>
-          Say this {accent} English {activeTarget.includes(" ") ? "phrase" : "word"}
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
-          <div style={{ fontSize: "26px", fontWeight: 700, color: "var(--color-text-primary)" }}>
-            {activeTarget || "—"}
-          </div>
-          <button
-            className="btn btn-ghost"
-            onClick={() => speak(activeTarget, accent)}
-            disabled={!activeTarget}
-            style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "13px" }}
-          >
-            <Volume2 size={16} /> Hear it
-          </button>
-        </div>
-
-        {/* Free mode: custom phrase + starter chips */}
-        {mode === "free" && (
-          <>
-            <input
-              className="input"
-              style={{ marginTop: "12px" }}
-              placeholder="…or type your own word / sentence to practice"
-              value={custom}
-              onChange={(e) => setCustom(e.target.value)}
-            />
-
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "12px" }}>
-              {words.map((w) => (
-                <button
-                  key={w.text}
-                  onClick={() => {
-                    setCustom("");
-                    setTarget(w.text);
-                    setResult(null);
-                  }}
-                  title={w.hint}
-                  style={{
-                    fontSize: "12px",
-                    padding: "5px 10px",
-                    borderRadius: "999px",
-                    cursor: "pointer",
-                    border: "1px solid var(--color-surface-300)",
-                    background:
-                      !custom.trim() && target === w.text
-                        ? "rgba(168,85,247,0.15)"
-                        : "transparent",
-                    color:
-                      !custom.trim() && target === w.text
-                        ? "var(--color-brand-500, #a855f7)"
-                        : "var(--color-text-secondary)",
-                  }}
-                >
-                  {w.text}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-
-        {/* Repeat mode: progress through the list */}
-        {mode === "repeat" && words.length > 0 && (
-          <div style={{ marginTop: "12px", fontSize: "12px", color: "var(--color-text-muted)" }}>
-            Word {wIndex + 1} of {words.length} · I'll say it, then you repeat it.
-            {words[wIndex]?.hint && (
-              <span> Hint: {words[wIndex].hint}</span>
+          <AlertCircle size={18} color="var(--color-accent-amber)" style={{ flexShrink: 0, marginTop: "2px" }} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            {status.unreachable ? (
+              <div style={{ fontSize: "13px", color: "var(--color-text-secondary)" }}>{status.detail}</div>
+            ) : status.code && status.code !== "missing_key" ? (
+              <>
+                <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--color-text-primary)" }}>
+                  The coach can&apos;t run with the current setup
+                </div>
+                <div style={{ fontSize: "13px", color: "var(--color-text-secondary)", marginTop: "4px", lineHeight: 1.55 }}>
+                  {status.detail}
+                </div>
+                <SettingsLink />
+              </>
+            ) : (
+              <>
+                <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--color-text-primary)" }}>
+                  Add a Google Gemini key to turn on voice coaching
+                </div>
+                <div style={{ fontSize: "13px", color: "var(--color-text-secondary)", marginTop: "4px", lineHeight: 1.55, maxWidth: "90ch" }}>
+                  The coach has to <em>hear</em> your recording, and Gemini is the model that listens. Get a free key
+                  at <strong>aistudio.google.com/apikey</strong> and paste it below. It's stored encrypted and used
+                  app-wide.
+                </div>
+                <ProviderKeyPanel provider="gemini" onSaved={loadStatus} />
+              </>
             )}
           </div>
-        )}
-      </div>
-
-      {/* Record control */}
-      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "10px", margin: "10px 0 18px" }}>
-        <button
-          onClick={recording ? stopAndSend : startRecording}
-          disabled={busy || !activeTarget || (status && !status.ready)}
-          style={{
-            width: "92px",
-            height: "92px",
-            borderRadius: "50%",
-            border: "none",
-            cursor: busy ? "default" : "pointer",
-            color: "#fff",
-            background: recording
-              ? "#ef4444"
-              : "var(--color-brand-500, #a855f7)",
-            boxShadow: recording
-              ? "0 0 0 8px rgba(239,68,68,0.18)"
-              : "0 6px 20px rgba(168,85,247,0.35)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            transition: "all 0.15s",
-            opacity: busy || !activeTarget || (status && !status.ready) ? 0.5 : 1,
-          }}
-        >
-          {recording ? <Square size={30} fill="#fff" /> : <Mic size={34} />}
-        </button>
-        <div style={{ fontSize: "13px", color: "var(--color-text-muted)", minHeight: "18px" }}>
-          {busy
-            ? "Analyzing your pronunciation…"
-            : recording
-            ? `Listening… ${elapsed}s (tap to stop)`
-            : "Tap to record"}
-        </div>
-      </div>
-
-      {error && (
-        <div
-          className="glass-card"
-          style={{ borderLeft: "3px solid #ef4444", background: "rgba(239,68,68,0.08)", marginBottom: "16px", fontSize: "13px", color: "var(--color-text-secondary)" }}
-        >
-          {error}
         </div>
       )}
 
-      {/* Feedback */}
-      {result && <FeedbackCard result={result} accent={accent} onRetry={startRecording} />}
+      <div className="pron-grid">
+        {/* Practice: target word, record button and word picker in one card */}
+        <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "20px", minWidth: 0 }}>
+          <Segmented
+            fill
+            ariaLabel="Practice mode"
+            value={mode}
+            onChange={(m) => (m === "repeat" ? enterRepeatMode() : setMode("free"))}
+            options={[
+              { value: "free", label: "Free practice", icon: Mic },
+              { value: "repeat", label: "Repeat after me", icon: Repeat },
+            ]}
+          />
 
-      {/* Repeat mode: advance to the next word */}
-      {mode === "repeat" && result && (
-        <button
-          className="btn"
-          onClick={nextWord}
-          style={{
-            marginTop: "12px",
-            width: "100%",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "8px",
-            fontSize: "14px",
-            padding: "10px",
-            background: "var(--color-brand-500, #a855f7)",
-            color: "#fff",
-            border: "none",
-          }}
-        >
-          Next word <ArrowRight size={16} />
-        </button>
-      )}
+          <div style={{ display: "flex", alignItems: "center", gap: "24px", flexWrap: "wrap" }}>
+            <div style={{ flex: 1, minWidth: "240px" }}>
+              <div style={{ fontSize: "11px", textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--color-text-tertiary)", fontWeight: 600 }}>
+                Say this {accent} English {activeTarget.includes(" ") ? "phrase" : "word"}
+              </div>
+              <div
+                style={{
+                  fontSize: activeTarget.length > 28 ? "24px" : "36px",
+                  fontWeight: 700,
+                  color: "var(--color-text-primary)",
+                  lineHeight: 1.2,
+                  marginTop: "6px",
+                  overflowWrap: "anywhere",
+                  letterSpacing: "-0.5px",
+                }}
+              >
+                {activeTarget || "—"}
+              </div>
+              <button
+                className="btn btn-secondary"
+                onClick={() => speak(activeTarget, accent)}
+                disabled={!activeTarget}
+                style={{ marginTop: "14px" }}
+              >
+                <Volume2 size={15} /> Hear it
+              </button>
+              {mode === "repeat" && words.length > 0 && (
+                <div style={{ marginTop: "12px", fontSize: "12.5px", color: "var(--color-text-tertiary)", lineHeight: 1.5 }}>
+                  Word {wIndex + 1} of {words.length} · I'll say it, then you repeat it.
+                  {words[wIndex]?.hint && <span> Hint: {words[wIndex].hint}</span>}
+                </div>
+              )}
+            </div>
 
-      {/* Progress */}
-      <ProgressPanel history={history} />
+            {/* Record control */}
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "10px", minWidth: "150px" }}>
+              <button
+                onClick={recording ? stopAndSend : startRecording}
+                disabled={!recording && !canRecord}
+                aria-label={recording ? "Stop recording" : "Start recording"}
+                className={recording ? "pron-recording" : undefined}
+                style={{
+                  width: "96px",
+                  height: "96px",
+                  borderRadius: "50%",
+                  border: "none",
+                  cursor: recording || canRecord ? "pointer" : "not-allowed",
+                  color: "#fff",
+                  background: recording ? "var(--color-accent-red)" : "var(--color-brand-500)",
+                  boxShadow: recording ? undefined : "0 8px 24px rgba(109, 40, 217, 0.35)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  transition: "background 0.15s, opacity 0.15s",
+                  opacity: recording || canRecord ? 1 : 0.45,
+                }}
+              >
+                {recording ? <Square size={30} fill="#fff" /> : <Mic size={36} />}
+              </button>
+              <div style={{ fontSize: "12.5px", color: "var(--color-text-tertiary)", textAlign: "center", minHeight: "18px" }}>
+                {busy
+                  ? "Analyzing your pronunciation…"
+                  : recording
+                    ? `Listening… ${elapsed}s · tap to stop`
+                    : notReady
+                      ? "Needs a Gemini key"
+                      : `Tap to record · up to ${MAX_SECONDS}s`}
+              </div>
+            </div>
+          </div>
+
+          {/* Free mode: your own text or a starter word */}
+          {mode === "free" && (
+            <div style={{ borderTop: "1px solid var(--color-surface-300)", paddingTop: "18px", display: "flex", flexDirection: "column", gap: "12px" }}>
+              <input
+                className="input"
+                placeholder="Type your own word or sentence to practice…"
+                value={custom}
+                onChange={(e) => setCustom(e.target.value)}
+              />
+              <div>
+                <div style={{ fontSize: "11px", textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--color-text-tertiary)", fontWeight: 600 }}>
+                  Or pick one
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "8px" }}>
+                  {words.map((w) => {
+                    const active = !custom.trim() && target === w.text;
+                    return (
+                      <button
+                        key={w.text}
+                        onClick={() => {
+                          setCustom("");
+                          setTarget(w.text);
+                          setResult(null);
+                        }}
+                        title={w.hint}
+                        style={{
+                          fontSize: "12.5px",
+                          padding: "5px 12px",
+                          borderRadius: "999px",
+                          cursor: "pointer",
+                          fontFamily: "var(--font-sans)",
+                          border: `1px solid ${active ? "var(--color-brand-500)" : "var(--color-surface-300)"}`,
+                          background: active ? "rgba(109, 40, 217, 0.12)" : "var(--color-surface-150)",
+                          color: active ? "var(--color-brand-300)" : "var(--color-text-secondary)",
+                          fontWeight: active ? 600 : 400,
+                        }}
+                      >
+                        {w.text}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {error && <CoachError error={error} />}
+        </div>
+
+        {/* Feedback + progress */}
+        <div style={{ display: "flex", flexDirection: "column", gap: "16px", minWidth: 0 }}>
+          {result ? (
+            <>
+              <FeedbackCard result={result} accent={accent} onRetry={startRecording} />
+              {mode === "repeat" && (
+                <button className="btn btn-primary" onClick={nextWord} style={{ justifyContent: "center", padding: "10px" }}>
+                  Next word <ArrowRight size={16} />
+                </button>
+              )}
+            </>
+          ) : (
+            <FeedbackPlaceholder busy={busy} />
+          )}
+          <ProgressPanel history={history} />
+        </div>
+      </div>
     </motion.div>
   );
 }
 
-function ProgressPanel({ history }) {
-  if (!history || !history.stats || history.stats.total === 0) return null;
-  const { stats, recent = [], per_word = [] } = history;
+const sectionTitle = {
+  fontSize: "14px",
+  fontWeight: 600,
+  color: "var(--color-text-primary)",
+  display: "flex",
+  alignItems: "center",
+  gap: "8px",
+};
 
-  const Stat = ({ label, value, color }) => (
-    <div style={{ textAlign: "center", flex: 1 }}>
-      <div style={{ fontSize: "22px", fontWeight: 800, color: color || "var(--color-text-primary)" }}>
+// Shown in the feedback column until the first recording is scored.
+function FeedbackPlaceholder({ busy }) {
+  const steps = [
+    "Pick a word, or type your own word or sentence.",
+    "Press Hear it to listen to how it should sound.",
+    `Tap the microphone and say it (up to ${MAX_SECONDS} seconds).`,
+    "Get a score out of 100, what the coach heard, and how to fix each sound.",
+  ];
+  return (
+    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+      <div style={sectionTitle}>
+        <Sparkles size={15} color="var(--color-brand-500)" /> Your feedback
+      </div>
+      {busy ? (
+        <div style={{ fontSize: "13px", color: "var(--color-text-tertiary)" }}>Analyzing your pronunciation…</div>
+      ) : (
+        <ol style={{ listStyle: "none", display: "flex", flexDirection: "column", gap: "10px" }}>
+          {steps.map((text, i) => (
+            <li key={i} style={{ display: "flex", gap: "10px", alignItems: "flex-start", fontSize: "13px", color: "var(--color-text-secondary)", lineHeight: 1.5 }}>
+              <span
+                style={{
+                  width: "22px",
+                  height: "22px",
+                  flexShrink: 0,
+                  borderRadius: "50%",
+                  display: "grid",
+                  placeItems: "center",
+                  fontSize: "11.5px",
+                  fontWeight: 700,
+                  background: "rgba(109, 40, 217, 0.12)",
+                  color: "var(--color-brand-300)",
+                }}
+              >
+                {i + 1}
+              </span>
+              {text}
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+function ProgressStat({ label, value, color }) {
+  return (
+    <div
+      style={{
+        padding: "10px 8px",
+        borderRadius: "var(--radius-md)",
+        background: "var(--color-surface-200)",
+        textAlign: "center",
+      }}
+    >
+      <div style={{ fontSize: "20px", fontWeight: 700, color: color || "var(--color-text-primary)", display: "flex", alignItems: "center", justifyContent: "center", gap: "2px" }}>
         {value}
       </div>
-      <div style={{ fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-muted)" }}>
+      <div style={{ fontSize: "10.5px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-tertiary)", marginTop: "2px" }}>
         {label}
       </div>
     </div>
   );
+}
 
-  return (
-    <div className="glass-card" style={{ marginTop: "20px" }}>
-      <div style={{ fontSize: "13px", fontWeight: 700, color: "var(--color-text-primary)", marginBottom: "12px", display: "flex", alignItems: "center", gap: "6px" }}>
-        <Trophy size={15} color="var(--color-brand-500, #a855f7)" /> Your progress
-      </div>
-
-      <div style={{ display: "flex", gap: "10px", marginBottom: "8px" }}>
-        <Stat label="Avg score" value={stats.avg_score} color={scoreColor(stats.avg_score)} />
-        <Stat label="Best" value={stats.best_score} color={scoreColor(stats.best_score)} />
-        <Stat label="Today" value={stats.today} />
-        <Stat label="Total" value={stats.total} />
-        <div style={{ textAlign: "center", flex: 1 }}>
-          <div
-            style={{
-              fontSize: "22px",
-              fontWeight: 800,
-              color: stats.trend > 0 ? "#22c55e" : stats.trend < 0 ? "#ef4444" : "var(--color-text-muted)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: "2px",
-            }}
-          >
-            {stats.trend > 0 ? <TrendingUp size={18} /> : stats.trend < 0 ? <TrendingDown size={18} /> : null}
-            {stats.trend > 0 ? `+${stats.trend}` : stats.trend}
-          </div>
-          <div style={{ fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-muted)" }}>
-            Trend
-          </div>
+function ProgressPanel({ history }) {
+  const stats = history?.stats;
+  if (!stats || stats.total === 0) {
+    return (
+      <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+        <div style={sectionTitle}>
+          <Trophy size={15} color="var(--color-brand-500)" /> Your progress
+        </div>
+        <div style={{ fontSize: "13px", color: "var(--color-text-tertiary)", lineHeight: 1.5 }}>
+          Your scores, best words and trend show up here after your first recording.
         </div>
       </div>
+    );
+  }
+  const { recent = [], per_word = [] } = history;
+  const trendColor =
+    stats.trend > 0 ? "var(--color-accent-green)" : stats.trend < 0 ? "var(--color-accent-red)" : "var(--color-text-muted)";
 
-      {/* Recent attempts as a tiny score strip */}
+  return (
+    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+      <div style={sectionTitle}>
+        <Trophy size={15} color="var(--color-brand-500)" /> Your progress
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: "8px" }}>
+        <ProgressStat label="Avg" value={stats.avg_score} color={scoreColor(stats.avg_score)} />
+        <ProgressStat label="Best" value={stats.best_score} color={scoreColor(stats.best_score)} />
+        <ProgressStat label="Today" value={stats.today} />
+        <ProgressStat label="Total" value={stats.total} />
+        <ProgressStat
+          label="Trend"
+          color={trendColor}
+          value={
+            <>
+              {stats.trend > 0 ? <TrendingUp size={16} /> : stats.trend < 0 ? <TrendingDown size={16} /> : null}
+              {stats.trend > 0 ? `+${stats.trend}` : stats.trend}
+            </>
+          }
+        />
+      </div>
+
+      {/* Recent attempts as a small score strip (oldest → newest) */}
       {recent.length > 0 && (
-        <div style={{ display: "flex", gap: "3px", alignItems: "flex-end", height: "40px", marginTop: "10px" }}>
-          {[...recent].reverse().map((r) => (
-            <div
-              key={r.id}
-              title={`${r.target}: ${r.score}`}
-              style={{
-                flex: 1,
-                height: `${Math.max(6, r.score)}%`,
-                background: scoreColor(r.score),
-                borderRadius: "2px",
-                minWidth: "3px",
-                opacity: 0.85,
-              }}
-            />
-          ))}
+        <div>
+          <div style={{ fontSize: "11px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-tertiary)", marginBottom: "6px" }}>
+            Recent attempts
+          </div>
+          <div style={{ display: "flex", gap: "3px", alignItems: "flex-end", height: "44px" }}>
+            {[...recent].reverse().map((r) => (
+              <div
+                key={r.id}
+                title={`${r.target}: ${r.score}`}
+                style={{
+                  flex: 1,
+                  maxWidth: "24px",
+                  height: `${Math.max(6, r.score)}%`,
+                  background: scoreColor(r.score),
+                  borderRadius: "4px 4px 0 0",
+                  minWidth: "3px",
+                }}
+              />
+            ))}
+          </div>
         </div>
       )}
 
-      {/* Per-word best */}
+      {/* Best score per word */}
       {per_word.length > 0 && (
-        <div style={{ marginTop: "14px", display: "flex", flexDirection: "column", gap: "5px" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+          <div style={{ fontSize: "11px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-tertiary)" }}>
+            Best per word
+          </div>
           {per_word.map((w) => (
-            <div
-              key={w.target}
-              style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "12px" }}
-            >
-              <span style={{ color: "var(--color-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "70%" }}>
+            <div key={w.target} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", fontSize: "13px" }}>
+              <span style={{ color: "var(--color-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {w.target}
               </span>
-              <span style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                <span style={{ color: "var(--color-text-muted)", fontSize: "11px" }}>×{w.attempts}</span>
-                <span style={{ fontWeight: 700, color: scoreColor(w.best), minWidth: "26px", textAlign: "right" }}>
-                  {w.best}
-                </span>
+              <span style={{ display: "flex", alignItems: "center", gap: "10px", flexShrink: 0 }}>
+                <span style={{ color: "var(--color-text-muted)", fontSize: "11.5px" }}>×{w.attempts}</span>
+                <span style={{ fontWeight: 700, color: scoreColor(w.best), minWidth: "26px", textAlign: "right" }}>{w.best}</span>
               </span>
             </div>
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+// Codes the learner fixes in Settings (key, model choice, quota) — not by retrying.
+const SETTINGS_CODES = new Set([
+  "missing_key", "auth_failed", "permission_denied", "model_unavailable", "not_configured",
+  "unsupported_capability", "billing_required", "quota_exhausted",
+]);
+
+function SettingsLink() {
+  const navigate = useNavigate();
+  return (
+    <button
+      type="button"
+      className="btn btn-secondary"
+      style={{ marginTop: "8px" }}
+      onClick={() => navigate("/settings#ai-modules")}
+    >
+      Open AI settings
+    </button>
+  );
+}
+
+function CoachError({ error }) {
+  const text = typeof error === "string" ? error : error.text;
+  const code = typeof error === "string" ? null : error.code;
+  const wait = typeof error === "string" ? null : error.retryAfter;
+  return (
+    <div
+      role="alert"
+      style={{
+        display: "flex",
+        gap: "8px",
+        alignItems: "flex-start",
+        padding: "10px 12px",
+        borderRadius: "var(--radius-md)",
+        border: "1px solid color-mix(in srgb, var(--color-accent-red) 35%, transparent)",
+        background: "color-mix(in srgb, var(--color-accent-red) 8%, transparent)",
+        fontSize: "13px",
+        color: "var(--color-text-secondary)",
+      }}
+    >
+      <AlertCircle size={15} color="var(--color-accent-red)" style={{ flexShrink: 0, marginTop: "1px" }} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        {text}
+        {code === "rate_limited" && wait ? ` (about ${Math.ceil(wait)}s)` : ""}
+        {SETTINGS_CODES.has(code) && <div><SettingsLink /></div>}
+      </div>
     </div>
   );
 }
@@ -687,32 +784,38 @@ function FeedbackCard({ result, accent, onRetry }) {
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       className="glass-card"
-      style={{ borderTop: `3px solid ${color}` }}
+      style={{ borderTop: `3px solid ${color}`, display: "flex", flexDirection: "column", gap: "14px" }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: "16px", flexWrap: "wrap" }}>
-        {/* Score */}
         <div style={{ textAlign: "center", minWidth: "84px" }}>
-          <div style={{ fontSize: "34px", fontWeight: 800, color, lineHeight: 1 }}>
-            {result.score}
-          </div>
-          <div style={{ fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--color-text-muted)" }}>
+          <div style={{ fontSize: "36px", fontWeight: 800, color, lineHeight: 1 }}>{result.score}</div>
+          <div style={{ fontSize: "10.5px", textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--color-text-tertiary)", marginTop: "2px" }}>
             / 100
           </div>
         </div>
-        <div style={{ flex: 1, minWidth: "200px" }}>
+        <div style={{ flex: 1, minWidth: "180px" }}>
           <div style={{ fontSize: "17px", fontWeight: 700, color: "var(--color-text-primary)" }}>
             {result.is_correct ? "✓ " : ""}
             {result.verdict || (result.is_correct ? "Nicely done!" : "Keep practicing")}
           </div>
           <div style={{ fontSize: "13px", color: "var(--color-text-secondary)", marginTop: "4px" }}>
             You said: <strong>{result.heard || "—"}</strong>
+            {Number.isInteger(result.syllables_heard) && result.syllables_heard > 0 && (
+              <span style={{ color: "var(--color-text-tertiary)" }}> · {result.syllables_heard} syllable{result.syllables_heard === 1 ? "" : "s"}</span>
+            )}
           </div>
+          {result.stress && (
+            <div style={{ fontSize: "12.5px", color: "var(--color-text-tertiary)" }}>Stress: {result.stress}</div>
+          )}
           {result.correct_phonetic && (
             <div style={{ fontSize: "13px", color: "var(--color-text-secondary)", display: "flex", alignItems: "center", gap: "6px" }}>
               Target: <strong>{result.correct_phonetic}</strong>
+              {result.ipa && <span style={{ color: "var(--color-text-tertiary)" }}>{result.ipa}</span>}
               <button
                 className="btn btn-ghost"
                 onClick={() => speak(result.target, accent)}
+                aria-label="Hear the target again"
+                title="Hear it again"
                 style={{ fontSize: "11px", padding: "2px 8px" }}
               >
                 <Volume2 size={13} />
@@ -724,41 +827,38 @@ function FeedbackCard({ result, accent, onRetry }) {
 
       {/* Errors with fixes */}
       {result.errors?.length > 0 && (
-        <div style={{ marginTop: "14px", display: "flex", flexDirection: "column", gap: "8px" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
           {result.errors.map((er, i) => (
             <div
               key={i}
               style={{
                 padding: "10px 12px",
                 borderRadius: "var(--radius-md)",
-                background: "var(--color-surface-200, rgba(255,255,255,0.03))",
+                background: "var(--color-surface-200)",
                 border: "1px solid var(--color-surface-300)",
               }}
             >
               <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>
                 “{er.sound}” — {er.problem}
               </div>
-              <div style={{ fontSize: "13px", color: "var(--color-text-secondary)", marginTop: "3px" }}>
-                💡 {er.fix}
-              </div>
+              <div style={{ fontSize: "13px", color: "var(--color-text-secondary)", marginTop: "3px" }}>💡 {er.fix}</div>
             </div>
           ))}
         </div>
       )}
 
       {result.tip && (
-        <div style={{ marginTop: "12px", fontSize: "13px", color: "var(--color-text-secondary)", fontStyle: "italic" }}>
-          {result.tip}
-        </div>
+        <div style={{ fontSize: "13px", color: "var(--color-text-secondary)", fontStyle: "italic" }}>{result.tip}</div>
+      )}
+      {result.accent_note && (
+        <div style={{ fontSize: "12.5px", color: "var(--color-text-tertiary)" }}>US vs UK: {result.accent_note}</div>
       )}
 
-      <button
-        className="btn"
-        onClick={onRetry}
-        style={{ marginTop: "14px", display: "flex", alignItems: "center", gap: "6px", fontSize: "13px" }}
-      >
-        <RotateCcw size={15} /> Try again
-      </button>
+      <div>
+        <button className="btn btn-secondary" onClick={onRetry}>
+          <RotateCcw size={15} /> Try again
+        </button>
+      </div>
     </motion.div>
   );
 }

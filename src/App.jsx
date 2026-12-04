@@ -14,6 +14,7 @@ import { AnimatePresence } from "framer-motion";
 import { checkHealth } from "./api/client.js";
 import Sidebar from "./components/Sidebar.jsx";
 import ErrorBoundary from "./components/ErrorBoundary.jsx";
+import { ConfirmProvider } from "./components/ConfirmDialog.jsx";
 import Mailer from "./screens/Mailer.jsx";
 
 // --- Lazy-loaded screens (keeps initial bundle small for 8GB RAM) ---
@@ -29,6 +30,7 @@ const FreeZoner = lazy(() => import("./screens/FreeZonerHub.jsx"));
 const AutoPP = lazy(() => import("./screens/AutoPP.jsx"));
 const Pronunciation = lazy(() => import("./screens/Pronunciation.jsx"));
 const Fima = lazy(() => import("./screens/Fima.jsx"));
+const SendMail = lazy(() => import("./screens/SendMail.jsx"));
 
 // Simple loading fallback for lazy-loaded screens
 function ScreenLoader() {
@@ -150,6 +152,7 @@ function AppContent() {
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/stats" element={<Stats />} />
                 <Route path="/mailer" element={<Mailer />} />
+                <Route path="/send-mail" element={<SendMail />} />
                 <Route path="/quirlbot" element={<Quirlbot />} />
                 <Route path="/freezoner" element={<FreeZoner />} />
                 <Route path="/autopp" element={<AutoPP />} />
@@ -171,7 +174,9 @@ export default function App() {
   return (
     <ErrorBoundary>
       <BrowserRouter>
-        <AppContent />
+        <ConfirmProvider>
+          <AppContent />
+        </ConfirmProvider>
       </BrowserRouter>
     </ErrorBoundary>
   );

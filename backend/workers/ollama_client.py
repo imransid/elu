@@ -179,11 +179,25 @@ async def generate(
     When format_json=True we pass `format: "json"` to Ollama; this makes
     small local models much more consistent at emitting parseable JSON.
     """
+    from workers import ai_core
+    from workers.ai_core import AIError
+    ai_core.reset_call_context()
+    t0 = time.monotonic()
+    use_model = model or OLLAMA_MODEL
+
+    async def _fail(err: "AIError") -> None:
+        ai_core.set_last_error(err)
+        await ai_core.record_direct_call("ollama", use_model, t0, ok=False, error=err)
+
     if not await is_available():
+        await _fail(AIError("provider_unavailable",
+                            "Ollama isn't running on this computer. Install it from ollama.com and start it, "
+                            "or pick another provider in Settings → AI modules.",
+                            provider="ollama", model=use_model, local=True))
         return None
 
     body: dict = {
-        "model": model or OLLAMA_MODEL,
+        "model": use_model,
         "prompt": prompt,
         "stream": False,
         "options": {"temperature": temperature},
@@ -206,18 +220,39 @@ async def generate(
         log.warning("[ollama] connection error: %s: %s", type(e).__name__, e)
         _health_cache["ok"] = False
         _health_cache["checked_at"] = time.monotonic()
+        kind = "timeout" if isinstance(e, httpx.TimeoutException) else "provider_unavailable"
+        await _fail(AIError(kind, "Ollama didn't respond." if kind == "timeout" else "Couldn't reach Ollama.",
+                            provider="ollama", model=use_model, detail=type(e).__name__))
         return None
     except httpx.HTTPStatusError as e:
         log.warning(
             "[ollama] HTTP %d from /api/generate (model=%r): %s",
             e.response.status_code, body.get("model"), e,
         )
+        code = e.response.status_code
+        await _fail(AIError(
+            "model_unavailable" if code == 404 else "server_error",
+            f"Ollama doesn't have the model {use_model!r}. Run `ollama pull {use_model}`." if code == 404
+            else f"Ollama returned HTTP {code}.",
+            provider="ollama", model=use_model, status=code))
         return None
     except Exception as e:  # noqa: BLE001
         log.warning("[ollama] unexpected error in generate: %s: %s", type(e).__name__, e)
+        await _fail(AIError("unknown", provider="ollama", model=use_model, detail=str(e)))
         return None
 
-    return (data.get("response") or "").strip() or None
+    text = (data.get("response") or "").strip() or None
+    usage = {
+        "input_tokens": int(data.get("prompt_eval_count") or 0),
+        "output_tokens": int(data.get("eval_count") or 0),
+        "cost_usd": 0.0, "cost_is_estimate": False, "billing": "local",
+    }
+    if text:
+        ai_core.set_last_usage(usage)
+        await ai_core.record_direct_call("ollama", use_model, t0, ok=True, usage=usage)
+    else:
+        await _fail(AIError("invalid_response", "Ollama returned an empty answer.", provider="ollama", model=use_model))
+    return text
 
 
 async def generate_json(

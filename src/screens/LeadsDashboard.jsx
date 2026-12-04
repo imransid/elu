@@ -2,8 +2,8 @@
  * EluInstnt — Leads Dashboard Screen
  * Main table view with filters, search, pagination, and stats bar.
  *
- * Toolbar (left to right):
- *   Search · Status filter · Refresh · Columns · Export · Import · Remove empty · Clear all
+ * Header:  Import · Export · More (Remove empty, Clear all data) · Send Mail
+ * Toolbar: Search · Status · Type · Signal · Quality filters · Columns · Refresh
  *
  * Export streams a server-built .xlsx of every lead. Import accepts
  * .xlsx or .csv and uses smart deduplication on the backend (matches
@@ -22,7 +22,10 @@ import {
   Download,
   FileText,
   Filter,
+  Globe,
   Mail,
+  MapPin,
+  MoreHorizontal,
   RefreshCw,
   Search,
   Trash2,
@@ -40,9 +43,11 @@ import {
 } from "../api/client.js";
 import BulkSendModal from "../components/BulkSendModal.jsx";
 import BulkApplyModal from "../components/BulkApplyModal.jsx";
+import { useConfirm } from "../components/ConfirmDialog.jsx";
 
 const PER_PAGE = 25;
 const SEARCH_DEBOUNCE_MS = 300;
+const COLUMNS_STORAGE_KEY = "elu-leads-columns";
 
 function getWebsiteValue(lead) {
   return (
@@ -64,29 +69,22 @@ function getWebsiteLink(rawWebsite) {
 
 function getWebsiteLabel(rawWebsite) {
   if (!rawWebsite) return "—";
-  return rawWebsite.replace(/^https?:\/\//i, "").replace(/\/$/, "");
+  return rawWebsite
+    .replace(/^https?:\/\//i, "")
+    .replace(/^www\./i, "")
+    .replace(/\/$/, "");
 }
 
-// Intent-signal pill: shows the strongest "why now" trigger on a lead
-// (hiring / funding-news / tech) with the score in the tooltip. The email
-// writer opens on this same signal, so a green "Hiring" pill means the
-// outreach for that lead already references their open roles.
-const SIGNAL_PALETTE = {
-  hiring: { bg: "#ecfdf5", fg: "#047857", label: "Hiring" },
-  funding: { bg: "#eff6ff", fg: "#1d4ed8", label: "News" },
-  tech: { bg: "#f5f3ff", fg: "#6d28d9", label: "Tech" },
-};
+const ellipsis = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
 
-function SignalBadge({ lead }) {
-  const score = lead?.signal_score || 0;
-  const top = lead?.signals?.top;
-  if (!score || !top) {
-    return <span style={{ color: "var(--color-text-tertiary, #9ca3af)" }}>—</span>;
-  }
-  const p = SIGNAL_PALETTE[top.type] || SIGNAL_PALETTE.tech;
+const Empty = () => <span style={{ color: "var(--color-text-muted)" }}>—</span>;
+
+// Tinted pill that reads on both themes: translucent accent background,
+// accent-coloured text. `rgb` is "r, g, b"; `color` the text colour.
+function Pill({ rgb, color, title, children }) {
   return (
     <span
-      title={`${top.text} (signal score ${score}/100)`}
+      title={title}
       style={{
         display: "inline-flex",
         alignItems: "center",
@@ -94,13 +92,35 @@ function SignalBadge({ lead }) {
         borderRadius: 999,
         fontSize: 11,
         fontWeight: 700,
-        background: p.bg,
-        color: p.fg,
+        background: `rgba(${rgb}, 0.14)`,
+        color,
         whiteSpace: "nowrap",
       }}
     >
-      {p.label}
+      {children}
     </span>
+  );
+}
+
+// Intent-signal pill: shows the strongest "why now" trigger on a lead
+// (hiring / funding-news / tech) with the score in the tooltip. The email
+// writer opens on this same signal, so a green "Hiring" pill means the
+// outreach for that lead already references their open roles.
+const SIGNAL_PALETTE = {
+  hiring: { rgb: "16, 185, 129", color: "var(--color-accent-green)", label: "Hiring" },
+  funding: { rgb: "59, 130, 246", color: "var(--color-accent-blue)", label: "News" },
+  tech: { rgb: "139, 92, 246", color: "var(--color-brand-300)", label: "Tech" },
+};
+
+function SignalBadge({ lead }) {
+  const score = lead?.signal_score || 0;
+  const top = lead?.signals?.top;
+  if (!score || !top) return <Empty />;
+  const p = SIGNAL_PALETTE[top.type] || SIGNAL_PALETTE.tech;
+  return (
+    <Pill rgb={p.rgb} color={p.color} title={`${top.text} (signal score ${score}/100)`}>
+      {p.label}
+    </Pill>
   );
 }
 
@@ -108,67 +128,189 @@ function SignalBadge({ lead }) {
 // factor breakdown in the tooltip so the user can trust + filter the list.
 function RealnessBadge({ lead }) {
   const score = lead?.realness_score;
-  if (score == null) {
-    return <span style={{ color: "var(--color-text-tertiary, #9ca3af)" }}>—</span>;
-  }
+  if (score == null) return <Empty />;
   const band = lead?.realness_factors?.band
     || (score >= 70 ? "strong" : score >= 45 ? "likely" : score >= 25 ? "weak" : "suspect");
-  const c = score >= 70 ? { bg: "#dcfce7", fg: "#166534" }
-    : score >= 45 ? { bg: "#fef9c3", fg: "#854d0e" }
-      : score >= 25 ? { bg: "#ffedd5", fg: "#9a3412" }
-        : { bg: "#fee2e2", fg: "#991b1b" };
+  const c = score >= 70 ? { rgb: "16, 185, 129", color: "var(--color-accent-green)" }
+    : score >= 45 ? { rgb: "234, 179, 8", color: "var(--color-accent-amber)" }
+      : score >= 25 ? { rgb: "249, 115, 22", color: "#ea580c" }
+        : { rgb: "239, 68, 68", color: "var(--color-accent-red)" };
   const factors = lead?.realness_factors?.factors || [];
   const hit = factors.filter((f) => f.points > 0).map((f) => `${f.name} +${f.points}`).join(", ");
   return (
-    <span
+    <Pill
+      rgb={c.rgb}
+      color={c.color}
       title={`Realness ${score}/100 (${band})${hit ? " — " + hit : ""}. Higher = more likely a real, active business.`}
-      style={{
-        display: "inline-flex", alignItems: "center", padding: "2px 8px", borderRadius: 999,
-        fontSize: 11, fontWeight: 700, background: c.bg, color: c.fg, whiteSpace: "nowrap",
-      }}
     >
       {score} · {band}
-    </span>
+    </Pill>
   );
+}
+
+function StatusBadge({ lead }) {
+  if (!lead.email_status) {
+    return (
+      <span
+        className="badge"
+        style={{ background: "var(--color-surface-200)", color: "var(--color-text-tertiary)" }}
+      >
+        New
+      </span>
+    );
+  }
+  return <span className={`badge badge-${lead.email_status}`}>{lead.email_status}</span>;
+}
+
+// Avatar tint is derived from the name so a business keeps its colour.
+const AVATAR_TONES = [
+  "109, 40, 217",
+  "59, 130, 246",
+  "6, 182, 212",
+  "16, 185, 129",
+  "234, 179, 8",
+  "236, 72, 153",
+];
+
+function BusinessCell({ lead }) {
+  const name = lead.business_name || "Unknown business";
+  let hash = 0;
+  for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  const rgb = AVATAR_TONES[hash % AVATAR_TONES.length];
+  const initial = [...name.trim()][0]?.toUpperCase() || "?";
+  const meta = [lead.business_type, lead.city || lead.country].filter(Boolean).join(" · ");
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, maxWidth: 340 }}>
+      <div
+        aria-hidden="true"
+        style={{
+          width: 34,
+          height: 34,
+          flexShrink: 0,
+          borderRadius: 10,
+          display: "grid",
+          placeItems: "center",
+          background: `rgba(${rgb}, 0.14)`,
+          color: `rgb(${rgb})`,
+          fontWeight: 700,
+          fontSize: 14,
+        }}
+      >
+        {initial}
+      </div>
+      <div style={{ minWidth: 0 }}>
+        <div style={{ ...ellipsis, fontWeight: 600, color: "var(--color-text-primary)" }} title={name}>
+          {name}
+        </div>
+        {meta && (
+          <div style={{ ...ellipsis, fontSize: 12, color: "var(--color-text-tertiary)", textTransform: "capitalize" }}>
+            {meta}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TextCell({ value, maxWidth = 240, numeric = false, capitalize = false, color }) {
+  if (!value) return <Empty />;
+  return (
+    <div
+      title={String(value)}
+      style={{
+        ...ellipsis,
+        maxWidth,
+        color,
+        fontVariantNumeric: numeric ? "tabular-nums" : undefined,
+        textTransform: capitalize ? "capitalize" : undefined,
+      }}
+    >
+      {value}
+    </div>
+  );
+}
+
+function WebsiteCell({ lead }) {
+  const websiteValue = getWebsiteValue(lead);
+  if (!websiteValue) return <Empty />;
+  return (
+    <a
+      href={getWebsiteLink(websiteValue)}
+      target="_blank"
+      rel="noreferrer"
+      onClick={(e) => e.stopPropagation()}
+      title={websiteValue}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        maxWidth: 220,
+        color: "var(--color-accent-blue)",
+        textDecoration: "none",
+      }}
+    >
+      <Globe size={12} style={{ flexShrink: 0 }} />
+      <span style={ellipsis}>{getWebsiteLabel(websiteValue)}</span>
+    </a>
+  );
+}
+
+// Column registry — order here is the table + Columns-menu order.
+const COLUMNS = [
+  { id: "business", label: "Business", render: (l) => <BusinessCell lead={l} /> },
+  { id: "email", label: "Email", render: (l) => <TextCell value={l.email} /> },
+  { id: "phone", label: "Phone", render: (l) => <TextCell value={l.phone} numeric maxWidth={170} /> },
+  { id: "website", label: "Website", render: (l) => <WebsiteCell lead={l} /> },
+  { id: "signal", label: "Signal", render: (l) => <SignalBadge lead={l} /> },
+  { id: "realness", label: "Realness", render: (l) => <RealnessBadge lead={l} /> },
+  { id: "status", label: "Status", render: (l) => <StatusBadge lead={l} /> },
+  { id: "contact", label: "Contact person", render: (l) => <TextCell value={l.name} /> },
+  {
+    id: "whatsapp",
+    label: "WhatsApp",
+    render: (l) => <TextCell value={l.whatsapp} numeric color="var(--color-accent-green)" />,
+  },
+  { id: "compliment", label: "Compliment", render: (l) => <TextCell value={l.compliment} maxWidth={320} /> },
+  {
+    id: "location",
+    label: "Location",
+    render: (l) => <TextCell value={l.city ? `${l.city}, ${l.country}` : l.country} />,
+  },
+  { id: "type", label: "Type", render: (l) => <TextCell value={l.business_type} capitalize /> },
+  {
+    id: "date",
+    label: "Added",
+    render: (l) => (
+      <TextCell
+        value={l.created_at ? new Date(l.created_at).toLocaleDateString() : ""}
+        color="var(--color-text-muted)"
+      />
+    ),
+  },
+];
+
+const DEFAULT_COLUMNS = ["business", "email", "phone", "website", "signal", "status"];
+
+// Column choice is a per-viewer convenience: kept in localStorage, falling
+// back to the defaults when storage is unavailable or holds stale ids.
+function loadVisibleColumns() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(COLUMNS_STORAGE_KEY) || "null");
+    if (Array.isArray(saved)) {
+      const ids = saved.filter((id) => COLUMNS.some((c) => c.id === id));
+      if (ids.length) return new Set(ids);
+    }
+  } catch {
+    /* storage unavailable or corrupt — use defaults */
+  }
+  return new Set(DEFAULT_COLUMNS);
 }
 
 export default function LeadsDashboard() {
   const navigate = useNavigate();
-  const columnConfig = useMemo(
-    () => [
-      { id: "business", label: "Business" },
-      { id: "realness", label: "Realness" },
-      { id: "signal", label: "Signal" },
-      { id: "website", label: "Website" },
-      { id: "contact", label: "Contact" },
-      { id: "email", label: "Email" },
-      { id: "whatsapp", label: "WhatsApp" },
-      { id: "compliment", label: "Compliment" },
-      { id: "location", label: "Location" },
-      { id: "type", label: "Type" },
-      { id: "status", label: "Status" },
-      { id: "date", label: "Date" },
-    ],
-    [],
-  );
-  const columnIds = useMemo(
-    () => columnConfig.map((column) => column.id),
-    [columnConfig],
-  );
-  const defaultVisibleColumnIds = useMemo(
-    () => new Set(["business", "signal", "website", "email"]),
-    [],
-  );
-  const [visibleColumns, setVisibleColumns] = useState(() =>
-    columnIds.reduce(
-      (acc, columnId) => ({
-        ...acc,
-        [columnId]: defaultVisibleColumnIds.has(columnId),
-      }),
-      {},
-    ),
-  );
-  const [showColumnMenu, setShowColumnMenu] = useState(false);
+  const confirm = useConfirm();
+  const [visibleColumns, setVisibleColumns] = useState(loadVisibleColumns);
+  const [openMenu, setOpenMenu] = useState(null); // null | "columns" | "more"
   const [leads, setLeads] = useState([]);
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -225,6 +367,7 @@ export default function LeadsDashboard() {
   // --- Keep the latest fetch in-flight only (stale responses ignored) ---
   const fetchIdRef = useRef(0);
   const columnMenuRef = useRef(null);
+  const moreMenuRef = useRef(null);
   const fetchLeads = useCallback(async () => {
     const myId = ++fetchIdRef.current;
     setLoading(true);
@@ -245,15 +388,24 @@ export default function LeadsDashboard() {
     fetchLeads();
   }, [fetchLeads]);
 
+  // Close an open dropdown on any click outside it.
   useEffect(() => {
+    if (!openMenu) return;
+    const ref = openMenu === "columns" ? columnMenuRef : moreMenuRef;
     const handleDocumentClick = (event) => {
-      if (!columnMenuRef.current?.contains(event.target)) {
-        setShowColumnMenu(false);
-      }
+      if (!ref.current?.contains(event.target)) setOpenMenu(null);
     };
     document.addEventListener("mousedown", handleDocumentClick);
     return () => document.removeEventListener("mousedown", handleDocumentClick);
-  }, []);
+  }, [openMenu]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLUMNS_STORAGE_KEY, JSON.stringify([...visibleColumns]));
+    } catch {
+      /* storage unavailable — the choice just won't persist */
+    }
+  }, [visibleColumns]);
 
   const fetchStats = useCallback(async () => {
     try {
@@ -332,10 +484,18 @@ export default function LeadsDashboard() {
   };
 
   const handleRemoveEmptyLeads = async () => {
+    setOpenMenu(null);
     // Confirm so a misclick can't silently nuke rows. Pipeline runs and
     // winning examples are preserved — only the leads themselves go.
-    if (!window.confirm("Remove every lead with no website and no email?"))
-      return;
+    const confirmed = await confirm({
+      title: "Remove leads with no contact info?",
+      message:
+        "Deletes every lead that has no website, email, phone or WhatsApp. " +
+        "Leads you can still reach in any of those ways are kept.",
+      confirmLabel: "Remove leads",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     setPruning(true);
     try {
       const myId = ++fetchIdRef.current;
@@ -360,10 +520,18 @@ export default function LeadsDashboard() {
   };
 
   const handleClearAllData = async () => {
-    const msg =
-      "Permanently delete ALL leads, emails, analyses, pipeline history, and winning examples?\n\nSettings are not removed.";
-    if (!window.confirm(msg)) return;
-    if (!window.confirm("This cannot be undone. Continue?")) return;
+    setOpenMenu(null);
+    const confirmed = await confirm({
+      title: "Clear all data?",
+      message:
+        "Permanently deletes every lead with its emails and analyses, all searches, " +
+        "and the writer's winning examples.\nSettings, email accounts and templates are kept.",
+      details: [{ value: stats?.total_leads ?? total, label: "leads" }],
+      confirmLabel: "Delete everything",
+      tone: "danger",
+      requireText: "DELETE",
+    });
+    if (!confirmed) return;
     setClearing(true);
     try {
       const myId = ++fetchIdRef.current;
@@ -385,18 +553,27 @@ export default function LeadsDashboard() {
     }
   };
 
-  const visibleColumnCount = columnIds.filter(
-    (columnId) => visibleColumns[columnId],
-  ).length;
+  const shownColumns = COLUMNS.filter((c) => visibleColumns.has(c.id));
   const toggleColumn = (columnId) => {
-    if (visibleColumns[columnId] && visibleColumnCount === 1) return;
-    setVisibleColumns((prev) => ({ ...prev, [columnId]: !prev[columnId] }));
+    setVisibleColumns((prev) => {
+      if (prev.has(columnId) && prev.size === 1) return prev; // keep at least one
+      const next = new Set(prev);
+      if (next.has(columnId)) next.delete(columnId);
+      else next.add(columnId);
+      return next;
+    });
   };
 
   // While any blocking action is in-flight, lock the OTHER action buttons
   // so the user can't fire two destructive operations at once. This is
   // why the Remove/Clear buttons also disable during Export/Import.
   const anyActionBusy = exporting || importing || pruning || clearing;
+
+  const hasFilters = Boolean(
+    debouncedSearch || statusFilter || softwareFilter || signalFilter || qualityFilter,
+  );
+  const firstShown = total === 0 ? 0 : (page - 1) * PER_PAGE + 1;
+  const lastShown = Math.min(page * PER_PAGE, total);
 
   return (
     <motion.div
@@ -410,107 +587,194 @@ export default function LeadsDashboard() {
         gap: "16px",
       }}
     >
+      {/* Header — title + page actions */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "flex-end",
+          justifyContent: "space-between",
+          gap: 16,
+          flexWrap: "wrap",
+        }}
+      >
+        <div>
+          <h1
+            style={{
+              fontSize: 22,
+              fontWeight: 700,
+              color: "var(--color-text-primary)",
+              letterSpacing: "-0.3px",
+            }}
+          >
+            Leads
+          </h1>
+          <p style={{ fontSize: 13, color: "var(--color-text-tertiary)", marginTop: 2 }}>
+            Every business your searches found. Click a lead for details and outreach.
+          </p>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {/* Import — works on an empty DB too (that's the typical first use:
+              seed a fresh install from a previous export). */}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={anyActionBusy}
+            onClick={handleImportClick}
+            title="Import leads from .xlsx or .csv (smart deduplication)"
+          >
+            <Upload size={14} />
+            {importing ? "Importing…" : "Import"}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".xlsx,.xlsm,.csv"
+            style={{ display: "none" }}
+            onChange={handleImportFile}
+          />
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={anyActionBusy || total === 0}
+            onClick={handleExport}
+            title={total === 0 ? "No leads to export" : "Download all leads as Excel (.xlsx)"}
+          >
+            <Download size={14} />
+            {exporting ? "Exporting…" : "Export"}
+          </button>
+
+          {/* Destructive / rare actions live behind "More" so they're never
+              one stray click away. */}
+          <div ref={moreMenuRef} style={{ position: "relative" }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: "8px 10px" }}
+              onClick={() => setOpenMenu((m) => (m === "more" ? null : "more"))}
+              aria-expanded={openMenu === "more"}
+              aria-haspopup="menu"
+              aria-label="More actions"
+              title="More actions"
+            >
+              {pruning || clearing ? <RefreshCw size={16} className="animate-spin" /> : <MoreHorizontal size={16} />}
+            </button>
+            {openMenu === "more" && (
+              <div className="dropdown-menu" role="menu" style={{ minWidth: 260 }}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item"
+                  disabled={anyActionBusy || total === 0}
+                  onClick={handleRemoveEmptyLeads}
+                  title="Deletes leads with no website, email, phone or WhatsApp"
+                >
+                  <Filter size={14} />
+                  Remove leads with no contact info
+                </button>
+                <div className="menu-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item is-danger"
+                  disabled={anyActionBusy || total === 0}
+                  onClick={handleClearAllData}
+                >
+                  <Trash2 size={14} />
+                  Clear all data…
+                </button>
+              </div>
+            )}
+          </div>
+
+          {softwareFilter === "software" && (
+            <button
+              type="button"
+              className="btn"
+              disabled={anyActionBusy}
+              onClick={() => setBulkApplyOpen(true)}
+              title="Send a tailored cover letter + your CV to every software/app-dev lead"
+              style={{
+                background: "linear-gradient(135deg, #0ea5e9, #6366f1)",
+                color: "#fff",
+                fontWeight: 700,
+              }}
+            >
+              <FileText size={14} />
+              Apply to all (CV + cover letter)
+            </button>
+          )}
+
+          {/* SEND MAIL — fires the bulk-send modal scoped to whatever
+              filter the user has currently set (status / search / etc).
+              The modal does its own preflight (audience breakdown +
+              tracking diagnostic) before any SMTP traffic. */}
+          <button
+            type="button"
+            className="btn"
+            disabled={anyActionBusy || total === 0}
+            onClick={() => setBulkOpen(true)}
+            title={total === 0 ? "No leads in scope" : "Send mail to every lead matching the current filter"}
+            style={{
+              background: "linear-gradient(135deg, var(--color-brand-500), var(--color-brand-400))",
+              color: "#fff",
+              fontWeight: 700,
+              boxShadow: "0 4px 14px rgba(109, 40, 217, .35), inset 0 1px 0 rgba(255,255,255,.18)",
+            }}
+          >
+            <Mail size={14} />
+            Send Mail
+          </button>
+        </div>
+      </div>
+
       {/* Stats Bar */}
-      <div style={{ display: "flex", gap: "12px" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "12px" }}>
         {[
-          {
-            label: "Total Leads",
-            value: stats?.total_leads ?? "—",
-            icon: Users,
-            color: "var(--color-brand-500)",
-          },
-          {
-            label: "Sent Today",
-            value: stats?.emails_sent_today ?? "—",
-            icon: Mail,
-            color: "var(--color-accent-blue)",
-          },
-          {
-            label: "Reply Rate",
-            value: stats ? `${stats.reply_rate}%` : "—",
-            icon: TrendingUp,
-            color: "var(--color-accent-green)",
-          },
-          {
-            label: "Active",
-            value: stats?.active_pipelines ?? "—",
-            icon: Activity,
-            color: "var(--color-accent-amber)",
-          },
+          { label: "Total Leads", value: stats?.total_leads ?? "—", icon: Users, color: "var(--color-brand-500)" },
+          { label: "Sent Today", value: stats?.emails_sent_today ?? "—", icon: Mail, color: "var(--color-accent-blue)" },
+          { label: "Reply Rate", value: stats ? `${stats.reply_rate}%` : "—", icon: TrendingUp, color: "var(--color-accent-green)" },
+          { label: "Active Pipelines", value: stats?.active_pipelines ?? "—", icon: Activity, color: "var(--color-accent-amber)" },
         ].map((s) => (
           <div
             key={s.label}
             className="glass-card"
-            style={{
-              flex: 1,
-              display: "flex",
-              alignItems: "center",
-              gap: "12px",
-              padding: "14px 16px",
-            }}
+            style={{ display: "flex", alignItems: "center", gap: "12px", padding: "14px 16px" }}
           >
             <div
               style={{
-                width: 36,
-                height: 36,
+                width: 38,
+                height: 38,
                 borderRadius: "var(--radius-md)",
-                background: `${s.color}15`,
+                background: `color-mix(in srgb, ${s.color} 14%, transparent)`,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
                 color: s.color,
+                flexShrink: 0,
               }}
             >
               <s.icon size={18} />
             </div>
             <div>
-              <div
-                style={{
-                  fontSize: "20px",
-                  fontWeight: 700,
-                  color: "var(--color-text-primary)",
-                }}
-              >
+              <div style={{ fontSize: "20px", fontWeight: 700, color: "var(--color-text-primary)", lineHeight: 1.2 }}>
                 {s.value}
               </div>
-              <div
-                style={{
-                  fontSize: "11px",
-                  color: "var(--color-text-tertiary)",
-                }}
-              >
-                {s.label}
-              </div>
+              <div style={{ fontSize: "11.5px", color: "var(--color-text-tertiary)" }}>{s.label}</div>
             </div>
           </div>
         ))}
       </div>
 
-      {/* Header + Filters */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: "12px",
-          flexWrap: "wrap",
-        }}
-      >
-        <h1
-          style={{
-            fontSize: "20px",
-            fontWeight: 700,
-            flex: 1,
-            color: "var(--color-text-primary)",
-          }}
-        >
-          Leads
-        </h1>
-        <div style={{ position: "relative", width: "240px" }}>
+      {/* Toolbar — search + filters + view controls */}
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div style={{ position: "relative", flex: "1 1 260px", maxWidth: 380 }}>
           <Search
             size={14}
             style={{
               position: "absolute",
-              left: "10px",
+              left: "11px",
               top: "50%",
               transform: "translateY(-50%)",
               color: "var(--color-text-muted)",
@@ -519,10 +783,10 @@ export default function LeadsDashboard() {
           <input
             id="leads-search"
             className="input"
-            placeholder="Search leads…"
+            placeholder="Search by name, email or phone…"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
-            style={{ paddingLeft: "32px" }}
+            style={{ paddingLeft: "34px" }}
           />
         </div>
         <select
@@ -530,6 +794,7 @@ export default function LeadsDashboard() {
           style={{ width: "140px" }}
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
+          aria-label="Email status"
         >
           <option value="">All Status</option>
           <option value="draft">Draft</option>
@@ -544,6 +809,7 @@ export default function LeadsDashboard() {
           value={softwareFilter}
           onChange={(e) => setSoftwareFilter(e.target.value)}
           title="Separate software / app-dev leads"
+          aria-label="Lead type"
         >
           <option value="">All Types</option>
           <option value="software">Software / App-Dev</option>
@@ -554,6 +820,7 @@ export default function LeadsDashboard() {
           value={signalFilter}
           onChange={(e) => setSignalFilter(e.target.value)}
           title="Intent signals: leads that are hiring, recently funded, or otherwise worth reaching out to NOW"
+          aria-label="Intent signals"
         >
           <option value="">All signals</option>
           <option value="hot">🔥 Hot signals</option>
@@ -564,112 +831,42 @@ export default function LeadsDashboard() {
           value={qualityFilter}
           onChange={(e) => setQualityFilter(e.target.value)}
           title="Realness: filter out likely-fake/parked/placeholder leads by their 0-100 realness score"
+          aria-label="Lead quality"
         >
           <option value="">All quality</option>
           <option value="hide-suspect">Hide suspect</option>
           <option value="strong">✅ Strong only</option>
         </select>
-        {/* SEND MAIL — fires the bulk-send modal scoped to whatever
-            filter the user has currently set (status / search / etc).
-            The modal does its own preflight (audience breakdown +
-            tracking diagnostic) before any SMTP traffic. */}
-        <button
-          type="button"
-          className="btn"
-          disabled={anyActionBusy || total === 0}
-          onClick={() => setBulkOpen(true)}
-          title={
-            total === 0
-              ? "No leads in scope"
-              : "Send mail to every lead matching the current filter"
-          }
-          style={{
-            background:
-              "linear-gradient(135deg, var(--color-brand-500), var(--color-brand-400))",
-            color: "#fff",
-            fontWeight: 700,
-            boxShadow:
-              "0 4px 14px rgba(109, 40, 217, .35), inset 0 1px 0 rgba(255,255,255,.18)",
-          }}
-        >
-          <Mail size={14} />
-          Send Mail
-        </button>
-        {softwareFilter === "software" && (
-          <button
-            type="button"
-            className="btn"
-            disabled={anyActionBusy}
-            onClick={() => setBulkApplyOpen(true)}
-            title="Send a tailored cover letter + your CV to every software/app-dev lead"
-            style={{
-              background:
-                "linear-gradient(135deg, #0ea5e9, #6366f1)",
-              color: "#fff",
-              fontWeight: 700,
-            }}
-          >
-            <FileText size={14} />
-            Apply to all (CV + cover letter)
-          </button>
-        )}
-        <button
-          className="btn btn-ghost"
-          onClick={() => {
-            fetchLeads();
-            fetchStats();
-          }}
-          aria-label="Refresh"
-          title="Refresh"
-        >
-          <RefreshCw size={14} />
-        </button>
+
+        <div style={{ flex: 1 }} />
+
         <div ref={columnMenuRef} style={{ position: "relative" }}>
           <button
             type="button"
             className="btn btn-ghost"
-            onClick={() => setShowColumnMenu((prev) => !prev)}
-            aria-expanded={showColumnMenu}
+            onClick={() => setOpenMenu((m) => (m === "columns" ? null : "columns"))}
+            aria-expanded={openMenu === "columns"}
+            aria-haspopup="menu"
             title="Show or hide columns"
           >
             <Columns3 size={14} />
             Columns
           </button>
-          {showColumnMenu && (
-            <div
-              className="glass-card"
-              style={{
-                position: "absolute",
-                top: "calc(100% + 8px)",
-                right: 0,
-                width: "200px",
-                padding: "10px",
-                zIndex: 10,
-                display: "flex",
-                flexDirection: "column",
-                gap: "8px",
-                border: "1px solid var(--color-surface-300)",
-              }}
-            >
-              {columnConfig.map((column) => {
-                const checked = visibleColumns[column.id];
-                const disabled = checked && visibleColumnCount === 1;
+          {openMenu === "columns" && (
+            <div className="dropdown-menu" role="menu">
+              {COLUMNS.map((column) => {
+                const checked = visibleColumns.has(column.id);
+                const locked = checked && visibleColumns.size === 1;
                 return (
                   <label
                     key={column.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "8px",
-                      fontSize: "12px",
-                      color: "var(--color-text-secondary)",
-                      opacity: disabled ? 0.6 : 1,
-                    }}
+                    className="menu-item"
+                    style={{ opacity: locked ? 0.6 : 1, cursor: locked ? "not-allowed" : "pointer" }}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={disabled}
+                      disabled={locked}
                       onChange={() => toggleColumn(column.id)}
                     />
                     {column.label}
@@ -679,295 +876,134 @@ export default function LeadsDashboard() {
             </div>
           )}
         </div>
-
-        {/* Export — disabled when DB is empty (nothing to export) and while
-            any other destructive action is running. */}
         <button
           type="button"
-          className="btn btn-ghost"
-          disabled={anyActionBusy || total === 0}
-          onClick={handleExport}
-          title={
-            total === 0
-              ? "No leads to export"
-              : "Download all leads as Excel (.xlsx)"
-          }
+          className="icon-btn"
+          style={{ width: 36, height: 36 }}
+          onClick={() => {
+            fetchLeads();
+            fetchStats();
+          }}
+          aria-label="Refresh"
+          title="Refresh"
         >
-          <Download size={14} />
-          {exporting ? "Exporting…" : "Export"}
-        </button>
-
-        {/* Import — works on an empty DB too (that's the typical first use:
-            seed a fresh install from a previous export). Only blocked while
-            another action is running. */}
-        <button
-          type="button"
-          className="btn btn-ghost"
-          disabled={anyActionBusy}
-          onClick={handleImportClick}
-          title="Import leads from .xlsx or .csv (smart deduplication)"
-        >
-          <Upload size={14} />
-          {importing ? "Importing…" : "Import"}
-        </button>
-
-        {/* Hidden file input — driven by the Import button's click handler.
-            Kept inside the toolbar (rather than at the body root) so React's
-            render tree stays simple and the input is always live whenever
-            the button next to it is rendered. */}
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".xlsx,.xlsm,.csv"
-          style={{ display: "none" }}
-          onChange={handleImportFile}
-        />
-
-        <button
-          type="button"
-          className="btn btn-ghost"
-          disabled={anyActionBusy || total === 0}
-          onClick={handleRemoveEmptyLeads}
-          title={
-            total === 0
-              ? "No leads loaded"
-              : "Delete leads that have no website and no email"
-          }
-        >
-          <Filter size={14} />
-          {pruning ? "Removing…" : "Remove empty"}
-        </button>
-        <button
-          type="button"
-          className="btn btn-danger"
-          disabled={anyActionBusy || total === 0}
-          onClick={handleClearAllData}
-          title={
-            total === 0
-              ? "No data to clear"
-              : "Delete all leads and related data"
-          }
-        >
-          <Trash2 size={14} />
-          {clearing ? "Clearing…" : "Clear all data"}
+          <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
         </button>
       </div>
 
-      {/* Table */}
+      {/* Table card */}
       <div
         style={{
           flex: 1,
-          overflow: "auto",
+          minHeight: 0,
+          display: "flex",
+          flexDirection: "column",
           borderRadius: "var(--radius-lg)",
           border: "1px solid var(--color-surface-300)",
           background: "var(--color-surface-100)",
+          overflow: "hidden",
         }}
       >
-        <table className="data-table">
-          <thead>
-            <tr>
-              {visibleColumns.business && <th>Business</th>}
-              {visibleColumns.realness && <th>Realness</th>}
-              {visibleColumns.signal && <th>Signal</th>}
-              {visibleColumns.website && <th>Website</th>}
-              {visibleColumns.contact && <th>Contact</th>}
-              {visibleColumns.email && <th>Email</th>}
-              {visibleColumns.whatsapp && <th>WhatsApp</th>}
-              {visibleColumns.compliment && <th>Compliment</th>}
-              {visibleColumns.location && <th>Location</th>}
-              {visibleColumns.type && <th>Type</th>}
-              {visibleColumns.status && <th>Status</th>}
-              {visibleColumns.date && <th>Date</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              Array.from({ length: 8 }).map((_, i) => (
-                <tr key={i}>
-                  {Array.from({ length: visibleColumnCount }).map((_, j) => (
-                    <td key={j}>
-                      <div
-                        className="skeleton"
-                        style={{ height: 14, width: "80%" }}
-                      />
-                    </td>
-                  ))}
-                </tr>
-              ))
-            ) : leads.length === 0 ? (
+        <div style={{ flex: 1, overflow: "auto" }}>
+          <table className="data-table">
+            <thead>
               <tr>
-                <td
-                  colSpan={visibleColumnCount}
-                  style={{
-                    textAlign: "center",
-                    padding: "60px",
-                    color: "var(--color-text-muted)",
-                  }}
-                >
-                  No leads found. Start a pipeline to generate leads.
-                </td>
+                {shownColumns.map((c) => (
+                  <th key={c.id}>{c.label}</th>
+                ))}
               </tr>
-            ) : (
-              leads.map((lead) => (
-                <tr key={lead.id} onClick={() => navigate(`/leads/${lead.id}`)}>
-                  {visibleColumns.business && (
-                    <td
-                      style={{
-                        fontWeight: 500,
-                        color: "var(--color-text-primary)",
-                        maxWidth: "200px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {lead.business_name}
-                    </td>
-                  )}
-                  {visibleColumns.realness && (
-                    <td>
-                      <RealnessBadge lead={lead} />
-                    </td>
-                  )}
-                  {visibleColumns.signal && (
-                    <td>
-                      <SignalBadge lead={lead} />
-                    </td>
-                  )}
-                  {visibleColumns.website && (
-                    <td
-                      style={{
-                        fontSize: "12px",
-                        maxWidth: "220px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {(() => {
-                        const websiteValue = getWebsiteValue(lead);
-                        if (!websiteValue) return "—";
-                        return (
-                          <a
-                            href={getWebsiteLink(websiteValue)}
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            style={{ color: "var(--color-accent-blue)" }}
-                          >
-                            {getWebsiteLabel(websiteValue)}
-                          </a>
-                        );
-                      })()}
-                    </td>
-                  )}
-                  {visibleColumns.contact && <td>{lead.name || "—"}</td>}
-                  {visibleColumns.email && (
-                    <td style={{ fontSize: "12px" }}>{lead.email || "—"}</td>
-                  )}
-                  {visibleColumns.whatsapp && (
-                    <td style={{ fontSize: "12px" }}>
-                      {lead.whatsapp ? (
-                        <span style={{ color: "#25D366" }}>{lead.whatsapp}</span>
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                  )}
-                  {visibleColumns.compliment && (
-                    <td
-                      style={{
-                        fontSize: "12px",
-                        maxWidth: "320px",
-                        color: "var(--color-text-secondary)",
-                        fontStyle: lead.compliment ? "normal" : "italic",
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                      title={lead.compliment || ""}
-                    >
-                      {lead.compliment || "—"}
-                    </td>
-                  )}
-                  {visibleColumns.location && (
-                    <td>
-                      {lead.city
-                        ? `${lead.city}, ${lead.country}`
-                        : lead.country || "—"}
-                    </td>
-                  )}
-                  {visibleColumns.type && (
-                    <td>
-                      <span
-                        style={{
-                          fontSize: "12px",
-                          textTransform: "capitalize",
-                        }}
-                      >
-                        {lead.business_type || "—"}
-                      </span>
-                    </td>
-                  )}
-                  {visibleColumns.status && (
-                    <td>
-                      <span
-                        className={`badge badge-${lead.email_status || "draft"}`}
-                      >
-                        {lead.email_status || "new"}
-                      </span>
-                    </td>
-                  )}
-                  {visibleColumns.date && (
-                    <td
-                      style={{
-                        fontSize: "12px",
-                        color: "var(--color-text-muted)",
-                      }}
-                    >
-                      {lead.created_at
-                        ? new Date(lead.created_at).toLocaleDateString()
-                        : "—"}
-                    </td>
-                  )}
+            </thead>
+            <tbody>
+              {loading && leads.length === 0 ? (
+                Array.from({ length: 8 }).map((_, i) => (
+                  <tr key={i}>
+                    {shownColumns.map((c) => (
+                      <td key={c.id}>
+                        <div className="skeleton" style={{ height: 14, width: "80%" }} />
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              ) : leads.length === 0 ? (
+                <tr style={{ cursor: "default" }}>
+                  <td colSpan={shownColumns.length} style={{ textAlign: "center", padding: "64px 24px" }}>
+                    <MapPin size={26} color="var(--color-brand-500)" />
+                    <div style={{ fontSize: 14, fontWeight: 600, color: "var(--color-text-primary)", marginTop: 10 }}>
+                      {hasFilters ? "No leads match these filters" : "No leads yet"}
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--color-text-tertiary)", margin: "4px 0 16px" }}>
+                      {hasFilters
+                        ? "Try a different search or clear a filter."
+                        : "Run a search in New Pipeline to find businesses."}
+                    </div>
+                    {!hasFilters && (
+                      <button className="btn btn-primary" onClick={() => navigate("/pipeline/new")}>
+                        <MapPin size={14} />
+                        Start a search
+                      </button>
+                    )}
+                  </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+              ) : (
+                leads.map((lead) => (
+                  <tr key={lead.id} onClick={() => navigate(`/leads/${lead.id}`)}>
+                    {shownColumns.map((c) => (
+                      <td key={c.id} style={{ paddingTop: 10, paddingBottom: 10 }}>
+                        {c.render(lead)}
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
 
-      {/* Pagination */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          fontSize: "12px",
-          color: "var(--color-text-tertiary)",
-        }}
-      >
-        <span>{total} leads total</span>
-        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          <button
-            className="btn btn-ghost"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => p - 1)}
-            style={{ padding: "4px 8px" }}
-          >
-            <ChevronLeft size={14} /> Prev
-          </button>
+        {/* Pagination */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: "10px 16px",
+            borderTop: "1px solid var(--color-surface-300)",
+            fontSize: "12.5px",
+            color: "var(--color-text-tertiary)",
+          }}
+        >
           <span>
-            Page {page} of {totalPages}
+            Showing{" "}
+            <strong style={{ color: "var(--color-text-primary)" }}>
+              {firstShown}–{lastShown}
+            </strong>{" "}
+            of <strong style={{ color: "var(--color-text-primary)" }}>{total}</strong> leads
           </span>
-          <button
-            className="btn btn-ghost"
-            disabled={page >= totalPages}
-            onClick={() => setPage((p) => p + 1)}
-            style={{ padding: "4px 8px" }}
-          >
-            Next <ChevronRight size={14} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              className="icon-btn"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => p - 1)}
+              aria-label="Previous page"
+              title="Previous page"
+              style={{ cursor: page <= 1 ? "not-allowed" : "pointer" }}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <span style={{ minWidth: 90, textAlign: "center" }}>
+              Page {page} of {totalPages}
+            </span>
+            <button
+              className="icon-btn"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => p + 1)}
+              aria-label="Next page"
+              title="Next page"
+              style={{ cursor: page >= totalPages ? "not-allowed" : "pointer" }}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
         </div>
       </div>
 

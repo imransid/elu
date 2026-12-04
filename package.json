@@ -10,6 +10,8 @@
     "dev:backend": "cd backend && ../.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload --log-level info",
     "dev:frontend": "vite",
     "dev:electron": "wait-on http://localhost:5173 && wait-on http-get://127.0.0.1:8000/health && yarn node ./scripts/run-electron.mjs",
+    "dev:win": "concurrently -k -n BE,FE,EL -c magenta,cyan,yellow \"yarn dev:backend:win\" \"vite\" \"yarn dev:electron\"",
+    "dev:backend:win": "cd backend && PYTHONUTF8=1 ../.venv/Scripts/python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --log-level info",
     "build": "vite build && electron-builder",
     "preview": "vite preview"
   },

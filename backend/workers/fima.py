@@ -29,7 +29,22 @@ from workers import fima_playbook
 log = logging.getLogger("eluinstnt.fima")
 
 # Anthropic API model for FIMA (Convinea path uses Opus via freezoner_cc).
-API_MODEL = "claude-opus-4-8"
+# DEFAULT_API_MODEL is the built-in choice; API_MODEL is what calls use, and
+# refresh_api_model() points it at the model picked in Settings → AI modules
+# (fima_claude_model). The FIMA router refreshes it at the start of each request.
+DEFAULT_API_MODEL = "claude-opus-4-8"
+API_MODEL = DEFAULT_API_MODEL
+
+
+async def refresh_api_model() -> str:
+    global API_MODEL
+    try:
+        row = await fetch_one("SELECT value FROM settings WHERE key = 'fima_claude_model'")
+        val = (row or {}).get("value") if row else None
+    except Exception:  # noqa: BLE001
+        val = None
+    API_MODEL = val.strip() if isinstance(val, str) and val.strip() else DEFAULT_API_MODEL
+    return API_MODEL
 
 # Engine setting (shared key with the FIMA router's /engine endpoints).
 _ENGINE_KEY = "fima_engine"

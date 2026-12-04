@@ -92,7 +92,9 @@ async def _api_key() -> str:
         row = await fetch_one("SELECT value FROM settings WHERE key='brave_api_key'")
     except Exception:  # noqa: BLE001
         return ""
-    return (str(row["value"]).strip() if row and row.get("value") else "")
+    from security import decrypt_secret
+    raw = row.get("value") if row else None
+    return (decrypt_secret(str(raw)) or "").strip() if raw else ""
 
 
 async def is_configured() -> bool:

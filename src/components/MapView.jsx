@@ -2,7 +2,8 @@
  * EluInstnt — MapView Component
  * ================================
  * Interactive Leaflet map for selecting business locations.
- * Dark-themed tiles. Click anywhere to drop a pin; the parent is
+ * The basemap follows the app theme (satellite in dark, topographic in
+ * light). Click anywhere to drop a pin; the parent is
  * notified immediately (with coordinates) and again when
  * reverse-geocoding resolves. If geocoding fails, the coordinates
  * still work — the UI never gets stuck on "Click on the map to select…".
@@ -12,20 +13,49 @@
  * from a search box.
  */
 
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import L from 'leaflet';
+import { MousePointerClick } from 'lucide-react';
+import { getTheme, useTheme } from '../lib/theme.js';
 
-const SELECTED_ICON = L.divIcon({
-  className: '',
-  html: `<div style="
-    width: 24px; height: 24px;
-    background: #6d28d9;
-    border: 3px solid white;
-    border-radius: 50%;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.4);
-  "></div>`,
-  iconSize: [24, 24],
-  iconAnchor: [12, 12],
+// Esri basemaps: free, no API key. CARTO's dark_all now serves an
+// "API KEY REQUIRED" tile, and tile.openstreetmap.org 403s the packaged
+// app (file:// sends no Referer). Dark = satellite imagery (dimmed in CSS)
+// with the dark-canvas city labels on top, plus soft roads once zoomed to
+// city level (at world zoom they're just clutter); light = topographic,
+// which has its own labels and roads. Tile filters live in globals.css
+// (.elu-tiles-base).
+const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services';
+const BASEMAPS = {
+  dark: {
+    base: 'World_Imagery',
+    overlays: [
+      { service: 'Reference/World_Transportation', minZoom: 8, opacity: 0.6 },
+      { service: 'Canvas/World_Dark_Gray_Reference', maxZoom: 16 },
+    ],
+  },
+  light: { base: 'World_Topo_Map', overlays: [] },
+};
+const tileUrl = (service) => `${ESRI}/${service}/MapServer/tile/{z}/{y}/{x}`;
+
+// Brand teardrop pin with a pulsing ground ring (animations in globals.css).
+const PIN_ICON = L.divIcon({
+  className: 'elu-pin',
+  html: `
+    <span class="elu-pin-pulse"></span>
+    <svg class="elu-pin-body" viewBox="0 0 32 42" width="32" height="42" aria-hidden="true">
+      <defs>
+        <linearGradient id="elu-pin-fill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#8446ff"/>
+          <stop offset="1" stop-color="#5b21b6"/>
+        </linearGradient>
+      </defs>
+      <path d="M16 1C7.7 1 1 7.6 1 15.8 1 26.6 16 41 16 41s15-14.4 15-25.2C31 7.6 24.3 1 16 1z"
+            fill="url(#elu-pin-fill)" stroke="#fff" stroke-width="2"/>
+      <circle cx="16" cy="15.5" r="5.5" fill="#fff"/>
+    </svg>`,
+  iconSize: [32, 42],
+  iconAnchor: [16, 41],
 });
 
 async function reverseGeocode(lat, lng, signal) {
@@ -45,12 +75,29 @@ async function reverseGeocode(lat, lng, signal) {
   };
 }
 
+// Replace the basemap layers on the map with the set for `theme`.
+// `basemapRef.current` holds { theme, layers } for the set currently shown.
+function setBasemap(map, basemapRef, theme) {
+  if (basemapRef.current?.theme === theme) return;
+  basemapRef.current?.layers.forEach((layer) => layer.remove());
+  const { base, overlays } = BASEMAPS[theme];
+  const layers = [
+    L.tileLayer(tileUrl(base), { className: 'elu-tiles-base', maxZoom: 19 }),
+    ...overlays.map(({ service, ...options }) => L.tileLayer(tileUrl(service), options)),
+  ];
+  layers.forEach((layer) => layer.addTo(map));
+  basemapRef.current = { theme, layers };
+}
+
 const MapView = forwardRef(function MapView({ onLocationSelect }, ref) {
   const mapRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const markerRef = useRef(null);
   const onSelectRef = useRef(onLocationSelect);
   const pendingGeocodeRef = useRef(null);
+  const basemapRef = useRef(null);
+  const [hasPin, setHasPin] = useState(false);
+  const { theme } = useTheme();
 
   // Keep the latest callback accessible to the Leaflet click handler
   // without having to re-attach it on every render.
@@ -61,11 +108,10 @@ const MapView = forwardRef(function MapView({ onLocationSelect }, ref) {
   function placePin(lat, lng) {
     const map = mapInstanceRef.current;
     if (!map) return;
-    if (markerRef.current) {
-      markerRef.current.setLatLng([lat, lng]);
-    } else {
-      markerRef.current = L.marker([lat, lng], { icon: SELECTED_ICON }).addTo(map);
-    }
+    // Re-create (rather than move) the marker so the drop-in animation replays.
+    markerRef.current?.remove();
+    markerRef.current = L.marker([lat, lng], { icon: PIN_ICON, interactive: false }).addTo(map);
+    setHasPin(true);
   }
 
   async function selectLatLng(lat, lng, prefilled) {
@@ -114,7 +160,7 @@ const MapView = forwardRef(function MapView({ onLocationSelect }, ref) {
     gotoLocation: (lat, lng, meta) => {
       const map = mapInstanceRef.current;
       if (!map) return;
-      map.setView([lat, lng], Math.max(map.getZoom(), 10), { animate: true });
+      map.flyTo([lat, lng], Math.max(map.getZoom(), 10), { duration: 1.2 });
       selectLatLng(lat, lng, meta);
     },
   }));
@@ -132,17 +178,7 @@ const MapView = forwardRef(function MapView({ onLocationSelect }, ref) {
       worldCopyJump: true,
     });
 
-    // Esri dark gray canvas: free, no API key. CARTO's dark_all now serves an
-    // "API KEY REQUIRED" tile, and tile.openstreetmap.org 403s the packaged
-    // app (file:// sends no Referer). Base = land/water + country names,
-    // Reference = city labels on top.
-    const esri = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas';
-    L.tileLayer(`${esri}/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`, {
-      maxZoom: 16,
-    }).addTo(map);
-    L.tileLayer(`${esri}/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`, {
-      maxZoom: 16,
-    }).addTo(map);
+    setBasemap(map, basemapRef, getTheme());
 
     map.on('click', (e) => {
       const { lat, lng } = e.latlng;
@@ -177,15 +213,31 @@ const MapView = forwardRef(function MapView({ onLocationSelect }, ref) {
       map.remove();
       mapInstanceRef.current = null;
       markerRef.current = null;
+      basemapRef.current = null;
     };
   }, []);
 
+  // Swap basemaps when the theme is toggled while the map is open.
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (map) setBasemap(map, basemapRef, theme);
+  }, [theme]);
+
   return (
-    <div
-      ref={mapRef}
-      id="map-view"
-      style={{ width: '100%', height: '100%', cursor: 'crosshair' }}
-    />
+    <div className="elu-map">
+      <div
+        ref={mapRef}
+        id="map-view"
+        style={{ width: '100%', height: '100%', cursor: 'crosshair' }}
+      />
+      <div className="elu-map-vignette" aria-hidden="true" />
+      {!hasPin && (
+        <div className="elu-map-hint">
+          <MousePointerClick size={14} />
+          Click anywhere to drop a pin
+        </div>
+      )}
+    </div>
   );
 });
 

@@ -226,9 +226,11 @@ async def _call_claude_with_web_search(business_type: str) -> Optional[dict]:
     support the tool (older anthropic package) or if Anthropic has
     rate-limited the web tool.
     """
-    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    # App-wide key (encrypted one from Settings, else .env).
+    from workers import claude_client
+    api_key = await claude_client.resolve_api_key()
     if not api_key:
-        log.warning("[industry] ANTHROPIC_API_KEY not set; can't research")
+        log.warning("[industry] no Anthropic API key set; can't research")
         return None
 
     try:

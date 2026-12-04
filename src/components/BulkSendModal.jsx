@@ -42,6 +42,7 @@ import {
   bulkSendProgress,
   bulkSendStart,
   getTrackingDiagnostic,
+  listMessageTemplates,
   repairTracking,
 } from "../api/client.js";
 
@@ -84,6 +85,8 @@ export default function BulkSendModal({
   onClose,
   filter,
   onJobComplete,
+  accountId = 0, // sending account (0 = .env Default)
+  title, // optional audience name, e.g. a saved search list
 }) {
   // ----- pre-send state -----
   const [preview, setPreview] = useState(null);
@@ -100,6 +103,14 @@ export default function BulkSendModal({
   const [trackReply, setTrackReply] = useState(true);
   const [fromName, setFromName] = useState("Alex");
 
+  // Message source: 0 = each lead's own draft, else a saved template id.
+  const [templates, setTemplates] = useState([]);
+  const [templateId, setTemplateId] = useState(0);
+  const sendFilter = useMemo(
+    () => (templateId ? { ...filter, template_id: templateId } : filter),
+    [filter, templateId],
+  );
+
   // ----- send phase state -----
   // phase: "pre" | "sending" | "done"
   const [phase, setPhase] = useState("pre");
@@ -114,19 +125,19 @@ export default function BulkSendModal({
     setPreviewLoading(true);
     setPreviewErr("");
     try {
-      const data = await bulkSendPreview(filter);
+      const data = await bulkSendPreview(sendFilter);
       setPreview(data);
     } catch (err) {
       setPreviewErr(err?.response?.data?.detail || err.message);
     } finally {
       setPreviewLoading(false);
     }
-  }, [filter]);
+  }, [sendFilter]);
 
   const loadDiag = useCallback(async () => {
     setDiagLoading(true);
     try {
-      const data = await getTrackingDiagnostic();
+      const data = await getTrackingDiagnostic(accountId);
       setDiag(data);
     } catch (err) {
       // Soft-fail — diag is informational, not blocking
@@ -145,7 +156,7 @@ export default function BulkSendModal({
     } finally {
       setDiagLoading(false);
     }
-  }, []);
+  }, [accountId]);
 
   useEffect(() => {
     if (!open) return;
@@ -155,9 +166,18 @@ export default function BulkSendModal({
     setSnapshot(null);
     setLogLines([]);
     lastSeqRef.current = 0;
-    loadPreview();
+    setTemplateId(0);
+    listMessageTemplates()
+      .then((data) => setTemplates(data.templates || []))
+      .catch(() => setTemplates([]));
     loadDiag();
-  }, [open, loadPreview, loadDiag]);
+  }, [open, loadDiag]);
+
+  // Separate from the reset above so switching the message source only
+  // re-counts the audience (no reset, no new SMTP/IMAP probe).
+  useEffect(() => {
+    if (open) loadPreview();
+  }, [open, loadPreview]);
 
   /* -- polling loop while sending -- */
   useEffect(() => {
@@ -214,12 +234,13 @@ export default function BulkSendModal({
   const handleStart = async () => {
     try {
       const { job_id } = await bulkSendStart({
-        filter,
+        filter: sendFilter,
         ratePerMin,
         dailyCap,
         trackOpen,
         trackReply,
         fromName,
+        accountId,
       });
       setJobId(job_id);
       setPhase("sending");
@@ -254,6 +275,7 @@ export default function BulkSendModal({
   if (!open) return null;
 
   const statusLabel = STATUS_LABEL[filter?.status || ""] || "All Status";
+  const audienceLabel = title ? `List: ${title}` : `Status: ${statusLabel}`;
 
   return (
     <div className="bsm-mask" onMouseDown={onClose}>
@@ -274,7 +296,7 @@ export default function BulkSendModal({
             <div className="bsm-title">
               {phase === "done"
                 ? "Bulk Send · Complete"
-                : `Bulk Send · ${statusLabel} Leads`}
+                : `Bulk Send · ${title || `${statusLabel} Leads`}`}
             </div>
             <div className="bsm-subtitle">
               {phase === "pre" && "Status-aware delivery with tracking"}
@@ -291,7 +313,10 @@ export default function BulkSendModal({
         <div className="bsm-body">
           {phase === "pre" && (
             <BulkPreSend
-              statusLabel={statusLabel}
+              audienceLabel={audienceLabel}
+              templates={templates}
+              templateId={templateId}
+              setTemplateId={setTemplateId}
               preview={preview}
               previewLoading={previewLoading}
               previewErr={previewErr}
@@ -330,7 +355,7 @@ export default function BulkSendModal({
               <div className="bsm-footer-summary">
                 {preview ? (
                   <>
-                    <b>{preview.drafts_ready}</b> draft
+                    <b>{preview.drafts_ready}</b> {templateId ? "email" : "draft"}
                     {preview.drafts_ready === 1 ? "" : "s"} ready · <b>{eta}</b>{" "}
                     ETA
                   </>
@@ -399,7 +424,10 @@ export default function BulkSendModal({
    PRE-SEND CONTENT
    ========================================================================== */
 function BulkPreSend({
-  statusLabel,
+  audienceLabel,
+  templates,
+  templateId,
+  setTemplateId,
   preview,
   previewLoading,
   previewErr,
@@ -419,10 +447,42 @@ function BulkPreSend({
   trackReply,
   setTrackReply,
 }) {
+  const template = templates.find((t) => t.id === templateId);
+
   return (
     <>
+      {/* MESSAGE SOURCE */}
+      <Section title="Message">
+        <div className="bsm-message">
+          <select
+            className="select"
+            value={templateId}
+            onChange={(e) => setTemplateId(Number(e.target.value))}
+          >
+            <option value={0}>Each lead's own draft</option>
+            {templates.map((t) => (
+              <option key={t.id} value={t.id}>
+                Template: {t.name}
+              </option>
+            ))}
+          </select>
+          <div className="bsm-message-hint">
+            {template ? (
+              <>
+                Subject: <b>{template.subject}</b> · placeholders are filled per
+                lead, and leads you've already emailed are skipped.
+              </>
+            ) : templates.length ? (
+              "Sends the draft written for each lead. Pick a template to send the same message to everyone."
+            ) : (
+              "Sends the draft written for each lead. Create templates on the Send Mail → Templates tab."
+            )}
+          </div>
+        </div>
+      </Section>
+
       {/* AUDIENCE BREAKDOWN */}
-      <Section title="Audience Breakdown" subtitle={`Status: ${statusLabel}`}>
+      <Section title="Audience Breakdown" subtitle={audienceLabel}>
         {previewErr ? (
           <div className="bsm-error">{previewErr}</div>
         ) : (
@@ -446,13 +506,23 @@ function BulkPreSend({
               variant="warn"
               hint="Skipped — lead has no email address"
             />
-            <Stat
-              label="Invalid / No Draft"
-              value={(preview?.invalid_email ?? 0) + (preview?.no_draft ?? 0)}
-              loading={previewLoading}
-              variant="err"
-              hint="Skipped — malformed email or no draft generated"
-            />
+            {templateId ? (
+              <Stat
+                label="Invalid / Emailed"
+                value={(preview?.invalid_email ?? 0) + (preview?.already_contacted ?? 0)}
+                loading={previewLoading}
+                variant="err"
+                hint="Skipped — malformed email or already emailed"
+              />
+            ) : (
+              <Stat
+                label="Invalid / No Draft"
+                value={(preview?.invalid_email ?? 0) + (preview?.no_draft ?? 0)}
+                loading={previewLoading}
+                variant="err"
+                hint="Skipped — malformed email or no draft generated"
+              />
+            )}
           </div>
         )}
       </Section>
@@ -918,6 +988,9 @@ function BulkSendStyles() {
         font-size: 14px; font-family: inherit;
       }
       .bsm-field-unit { font-size: 11px; color: var(--color-text-tertiary); white-space: nowrap; }
+      .bsm-message { display: flex; flex-direction: column; gap: 8px; }
+      .bsm-message-hint { font-size: 11.5px; color: var(--color-text-tertiary); line-height: 1.5; }
+      .bsm-message-hint b { color: var(--color-text-secondary); font-weight: 600; }
 
       .bsm-toggle {
         display: flex; align-items: center; gap: 12px;

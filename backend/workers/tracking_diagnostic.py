@@ -27,7 +27,7 @@ from typing import Any
 import aioimaplib
 
 from db.connection import fetch_one
-from workers import sender, tracker
+from workers import email_accounts, sender, tracker
 
 log = logging.getLogger("eluinstnt.tracking_diag")
 
@@ -36,27 +36,33 @@ log = logging.getLogger("eluinstnt.tracking_diag")
 # Individual probes
 # --------------------------------------------------------------------------- #
 
-async def _probe_smtp() -> dict:
+async def _probe_smtp(account_id: int = 0) -> dict:
     """Is SMTP configured AND able to authenticate?
 
     We don't actually send anything — we open a connection, STARTTLS,
     auth, then quit. Total round-trip is usually ~600-1500ms against
     Gmail. Anything > 5s and Gmail is likely throttling the IP, which
     matters because the bulk loop will hit the same throttle.
+
+    ``account_id`` 0 probes the .env Default; otherwise that saved account.
     """
-    if not sender.is_configured():
+    try:
+        cfg = await email_accounts.resolve_smtp_cfg(account_id)
+    except sender.SenderNotConfigured:
         return {
             "name": "smtp",
             "ok": False,
             "message": "SMTP not configured. Set GMAIL_EMAIL and GMAIL_APP_PASSWORD in .env.",
         }
-    cfg = sender._cfg()  # noqa: SLF001 — internal but stable
+    except ValueError as e:
+        return {"name": "smtp", "ok": False, "message": str(e)}
+    use_ssl = bool(cfg.get("use_ssl"))
     t0 = time.perf_counter()
     try:
         import aiosmtplib
         client = aiosmtplib.SMTP(
             hostname=cfg["host"], port=cfg["port"],
-            start_tls=True, timeout=10.0,
+            use_tls=use_ssl, start_tls=not use_ssl, timeout=10.0,
         )
         await client.connect()
         await client.login(cfg["email"], cfg["password"])
@@ -93,17 +99,23 @@ async def _probe_pixel() -> dict:
 
     # Hit the pixel route ourselves to make sure it actually serves. A
     # 200 response with image/gif media type is what we expect.
-    t0 = time.perf_counter()
-    try:
+    def fetch_pixel() -> tuple[int, str]:
         import urllib.request
         req = urllib.request.Request(f"{base}/t/__health_probe__.gif")
         with urllib.request.urlopen(req, timeout=4) as resp:  # noqa: S310
-            ok = resp.status == 200 and "image" in resp.headers.get("content-type", "")
-            latency = int((time.perf_counter() - t0) * 1000)
+            return resp.status, resp.headers.get("content-type", "")
+
+    t0 = time.perf_counter()
+    try:
+        # In a worker thread: the base is usually this very server, and a
+        # blocking call on the event loop would wait on itself until timeout.
+        status_code, content_type = await asyncio.to_thread(fetch_pixel)
+        ok = status_code == 200 and "image" in content_type
+        latency = int((time.perf_counter() - t0) * 1000)
         if not ok:
             return {
                 "name": "pixel", "ok": False, "latency_ms": latency,
-                "message": f"Unexpected response: {resp.status}",
+                "message": f"Unexpected response: {status_code}",
             }
         if is_local:
             return {
@@ -126,8 +138,17 @@ async def _probe_pixel() -> dict:
         }
 
 
-async def _probe_imap() -> dict:
+async def _probe_imap(account_id: int = 0) -> dict:
     """Is reply-detection running AND able to authenticate to IMAP?"""
+    if account_id:
+        # The reply poller only watches the .env Default inbox.
+        return {
+            "name": "imap", "ok": False, "warn": True,
+            "message": (
+                "Automatic reply detection only watches the Default (.env) inbox — "
+                "replies to this account won't be logged automatically."
+            ),
+        }
     cfg = tracker._imap_config()  # noqa: SLF001
     if not cfg:
         return {
@@ -172,8 +193,12 @@ async def _probe_imap() -> dict:
 # Aggregate
 # --------------------------------------------------------------------------- #
 
-async def run_full_diagnostic() -> dict[str, Any]:
+async def run_full_diagnostic(account_id: int = 0) -> dict[str, Any]:
     """Run all three probes in parallel and roll up an overall status.
+
+    ``account_id`` picks the sending account to probe (0 = .env Default).
+    For a saved account only SMTP can make the status "down" — reply
+    detection never covers it, which shouldn't block sending.
 
     Returns:
         {
@@ -183,9 +208,9 @@ async def run_full_diagnostic() -> dict[str, Any]:
         }
     """
     probes = await asyncio.gather(
-        _probe_smtp(),
+        _probe_smtp(account_id),
         _probe_pixel(),
-        _probe_imap(),
+        _probe_imap(account_id),
         return_exceptions=False,
     )
 
@@ -199,7 +224,7 @@ async def run_full_diagnostic() -> dict[str, Any]:
 
     if not smtp_ok:
         status = "down"
-    elif visibility_failures >= 2:
+    elif visibility_failures >= 2 and not account_id:
         status = "down"
     elif visibility_failures == 1:
         status = "degraded"

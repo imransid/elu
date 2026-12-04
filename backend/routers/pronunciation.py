@@ -16,13 +16,18 @@ Gemini's multimodal audio input lets the model judge the sounds directly.
 from __future__ import annotations
 
 import base64
+import io
 import logging
+import sys
+import wave
+from array import array
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from db.connection import execute, fetch_all, fetch_one
-from workers import gemini_client
+from workers import ai_core, ai_modules, gemini_client
+from workers.ai_core import AIError
 
 log = logging.getLogger("eluinstnt.routers.pronunciation")
 
@@ -57,44 +62,150 @@ class CheckRequest(BaseModel):
     accent: str = "American"    # reference accent for the coaching ("American"/"British")
 
 
+_ACCENT_GUIDE = {
+    "American": (
+        "General American: rhotic (every written r is pronounced), flapped t between "
+        "vowels (water sounds like WAH-der), the a in bath/dance as in cat."
+    ),
+    "British": (
+        "Standard Southern British (RP): non-rhotic (no r sound before a consonant or at "
+        "the end of a word: car sounds like KAH), crisp t between vowels, the a in "
+        "bath/dance as in father."
+    ),
+}
+
+
 def _build_prompt(target: str, accent: str) -> str:
     return (
         f"The learner was asked to say this in {accent} English:\n"
         f'TARGET: "{target}"\n\n'
-        "Listen to the attached audio of them saying it. Judge ONLY the "
-        "pronunciation of the target — ignore background noise and recording "
-        "quality. Be accurate but encouraging, like the world's best, kindest "
-        "accent coach.\n\n"
-        "Return ONLY this JSON object:\n"
-        "{\n"
-        '  "heard": "a plain phonetic spelling of what they ACTUALLY said, '
-        'e.g. \\"KUMF-ter-bull\\"",\n'
-        '  "is_correct": true/false,   // true only if a native speaker would '
-        "clearly understand it\n"
-        '  "score": 0-100,             // overall intelligibility/accuracy\n'
-        '  "verdict": "one short line, e.g. \\"Very close!\\" or \\"Good!\\"",\n'
-        '  "errors": [                 // [] if none; only real, audible issues\n'
-        '    {"sound": "the syllable/sound that was off, e.g. \\"or\\"", '
-        '"problem": "what was wrong in simple words", '
-        '"fix": "a concrete mouth/tongue tip to fix it"}\n'
-        "  ],\n"
-        '  "correct_phonetic": "how the target SHOULD sound, plain phonetics",\n'
-        '  "tip": "one friendly next-step coaching sentence"\n'
-        "}\n\n"
-        "Rules: keep every string short and simple (the learner is not a "
-        "linguist). No IPA symbols — use plain readable spellings like "
-        '"KUMF-ter-bul". If you genuinely cannot hear clear speech, set '
-        'is_correct=false, score=0, and put "Could not hear you clearly — '
-        'try again closer to the mic." in verdict.'
+        f"Reference accent: {_ACCENT_GUIDE[accent]}\n\n"
+        "Listen to the attached recording. Judge ONLY how the target was pronounced, "
+        "against the reference accent above. Ignore background noise and microphone "
+        "quality. Be accurate and encouraging, like the world's best, kindest accent coach.\n\n"
+        "Work in this order and fill every field of the JSON schema:\n"
+        "- heard: a plain respelling of exactly what they ACTUALLY said, syllable by "
+        "syllable, as if you had not been told the target. Do not autocorrect toward the "
+        "target: extra, missing or changed syllables and sounds must show up here.\n"
+        "- syllables_heard: how many syllables they actually said.\n"
+        "- speech_detected: true whenever you could make out any spoken words; false only "
+        "for silence or pure noise.\n"
+        "- is_correct: true only if a native speaker of this accent would clearly understand it.\n"
+        "- score: 0-100 overall accuracy for this accent (0 if no speech).\n"
+        "- verdict: one short line, e.g. Very close!\n"
+        "- errors: only real, audible problems (empty list if none). Each has the sound that "
+        "was off, the problem in simple words, and a concrete mouth/tongue fix.\n"
+        "- correct_phonetic: how the target SHOULD sound in this accent, as a plain "
+        "respelling with the stressed syllable in CAPITALS (e.g. KUMF-tuh-bul).\n"
+        "- ipa: the same in IPA for this accent, between slashes.\n"
+        "- stress: which syllable carries the main stress, in a few words.\n"
+        "- accent_note: one sentence on how American and British pronunciations of this "
+        "target differ, or that they are the same. Leave it empty if you are not sure.\n"
+        "- tip: one friendly next-step coaching sentence.\n"
+        "Keep every string short and simple: the learner is not a linguist. If there is no "
+        "clear speech, set speech_detected=false, is_correct=false, score=0 and verdict "
+        "to: Could not hear you clearly. Try again closer to the mic."
     )
 
 
 _SYSTEM = (
     "You are an elite English pronunciation and accent coach. You are precise, "
     "warm, and concrete. You never invent errors that are not audible, and you "
-    "never use IPA or jargon — only plain, encouraging guidance a beginner can "
-    "act on immediately."
+    "explain everything in plain words a beginner can act on immediately."
 )
+
+# Gemini structured-output schema (OpenAPI subset): the answer must match it.
+_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "speech_detected": {"type": "BOOLEAN"},
+        "heard": {"type": "STRING"},
+        "syllables_heard": {"type": "INTEGER"},
+        "is_correct": {"type": "BOOLEAN"},
+        "score": {"type": "INTEGER"},
+        "verdict": {"type": "STRING"},
+        "errors": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "sound": {"type": "STRING"},
+                    "problem": {"type": "STRING"},
+                    "fix": {"type": "STRING"},
+                },
+                "required": ["sound", "problem", "fix"],
+            },
+        },
+        "correct_phonetic": {"type": "STRING"},
+        "ipa": {"type": "STRING"},
+        "stress": {"type": "STRING"},
+        "accent_note": {"type": "STRING"},
+        "tip": {"type": "STRING"},
+    },
+    "required": ["speech_detected", "heard", "syllables_heard", "is_correct", "score", "verdict",
+                 "errors", "correct_phonetic", "ipa", "stress", "accent_note", "tip"],
+    # Listen → transcribe → find errors → score → only then the model answer.
+    "propertyOrdering": ["heard", "syllables_heard", "speech_detected", "errors", "score",
+                         "is_correct", "verdict", "correct_phonetic", "ipa", "stress",
+                         "accent_note", "tip"],
+}
+
+_MIN_SECONDS = 0.3
+_MAX_SECONDS = 30.0
+
+
+def _inspect_audio(raw: bytes, mime: str) -> dict:
+    """Validate the recording before spending quota on it. Raises AIError
+    (invalid_audio) with a message the learner can act on."""
+    info: dict = {"bytes": len(raw)}
+    if mime not in ("audio/wav", "audio/x-wav", "audio/wave"):
+        return info  # other formats: Gemini validates them
+    if raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise AIError("invalid_audio", "The recording isn't a valid WAV file. Record again.",
+                      provider="gemini", local=True)
+    try:
+        with wave.open(io.BytesIO(raw)) as w:
+            channels, width, rate, frames = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+            pcm = w.readframes(frames)
+    except (wave.Error, EOFError) as e:
+        raise AIError("invalid_audio", "The WAV recording is damaged. Record again.",
+                      provider="gemini", detail=str(e), local=True) from e
+    if not rate or not frames:
+        raise AIError("invalid_audio", "The recording is empty. Record again.", provider="gemini", local=True)
+    seconds = frames / float(rate)
+    info.update({"seconds": round(seconds, 2), "rate": rate, "channels": channels})
+    if seconds < _MIN_SECONDS:
+        raise AIError("invalid_audio", "That recording was too short. Hold the button while you speak.",
+                      provider="gemini", local=True)
+    if seconds > _MAX_SECONDS:
+        raise AIError("invalid_audio", f"That recording is {seconds:.0f}s long. Keep it under {int(_MAX_SECONDS)}s.",
+                      provider="gemini", local=True)
+    if width == 2 and pcm:
+        samples = array("h")
+        samples.frombytes(pcm[: len(pcm) - len(pcm) % 2])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        peak = max((abs(x) for x in samples), default=0) / 32768.0
+        info["peak"] = round(peak, 4)
+        if peak < 0.01:
+            raise AIError(
+                "invalid_audio",
+                "We couldn't hear anything: the recording is silent. Check that the right "
+                "microphone is selected and not muted, then try again.",
+                provider="gemini", local=True,
+            )
+    return info
+
+
+def _clean_errors(items) -> list[dict]:
+    out = []
+    for e in items if isinstance(items, list) else []:
+        if not isinstance(e, dict):
+            continue
+        row = {k: str(e.get(k) or "").strip()[:200] for k in ("sound", "problem", "fix")}
+        if any(row.values()):
+            out.append(row)
+    return out[:6]
 
 
 @router.get("/words")
@@ -105,16 +216,22 @@ async def starter_words() -> dict:
 
 @router.get("/status")
 async def coach_status() -> dict:
-    """Whether the audio coach is ready (i.e. a Gemini key is configured)."""
-    ready = await gemini_client.has_api_key()
-    return {
-        "ready": ready,
-        "engine": "gemini-2.5-flash",
-        "detail": (
-            "Ready." if ready else
-            "Add a Google Gemini API key in Settings to enable voice coaching."
-        ),
-    }
+    """Whether the audio coach is ready (a Gemini key, an allowed model, not paused)."""
+    cfg = await ai_modules.get_module_config("pronunciation")
+    model = cfg["model"]
+    if not await gemini_client.has_api_key():
+        return {"ready": False, "engine": model, "code": "missing_key",
+                "detail": "Add a Google Gemini API key in Settings > AI configuration to enable voice coaching."}
+    blocked = await gemini_client.model_allowed(model)
+    if blocked:
+        return {"ready": False, "engine": model, "code": blocked.kind, "detail": blocked.message}
+    paused = ai_core.check_circuit("gemini", model)
+    if paused:
+        return {"ready": False, "engine": model, "code": paused.kind, "detail": paused.message,
+                "retry_after": paused.retry_after}
+    caps = await gemini_client._setting("gemini_audio_capability", {}) or {}
+    return {"ready": True, "engine": model, "audio_verified": (caps.get(model) or {}).get("ok"),
+            "detail": "Ready."}
 
 
 @router.post("/check")
@@ -122,55 +239,65 @@ async def check_pronunciation(req: CheckRequest) -> dict:
     target = (req.target or "").strip()
     if not target:
         raise HTTPException(status_code=400, detail="No target word/phrase provided.")
+    if len(target) > 200:
+        raise HTTPException(status_code=400, detail="Keep the practice text under 200 characters.")
     if not req.audio_base64:
-        raise HTTPException(status_code=400, detail="No audio received.")
+        raise AIError("invalid_audio", "No audio was received. Record again.", provider="gemini", local=True)
 
-    # Validate + size-check the audio without trusting the client.
     try:
         raw = base64.b64decode(req.audio_base64, validate=True)
     except Exception:
-        raise HTTPException(status_code=400, detail="Audio was not valid base64.")
+        raise AIError("invalid_audio", "The audio upload was corrupted (bad base64). Record again.",
+                      provider="gemini", local=True) from None
     if not raw:
-        raise HTTPException(status_code=400, detail="Audio was empty.")
+        raise AIError("invalid_audio", "The recording was empty. Record again.", provider="gemini", local=True)
     if len(raw) > _MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Recording too long — keep it under a few seconds.")
+        raise HTTPException(status_code=413, detail="Recording too long. Keep it under a few seconds.")
 
-    if not await gemini_client.has_api_key():
-        raise HTTPException(
-            status_code=400,
-            detail="Voice coaching needs a Google Gemini API key. Add one in "
-                   "Settings → AI provider, then try again.",
-        )
-
+    mime = (req.mime_type or "audio/wav").split(";")[0].strip().lower()
     accent = "British" if (req.accent or "").lower().startswith("brit") else "American"
-    result = await gemini_client.generate_json_with_audio(
-        _build_prompt(target, accent),
-        audio_b64=req.audio_base64,
-        mime_type=req.mime_type or "audio/wav",
-        system=_SYSTEM,
-        temperature=0.3,
-    )
-    if not result:
-        raise HTTPException(
-            status_code=502,
-            detail="The coach could not analyze that clip. Check your Gemini "
-                   "key/quota and try again.",
+    cfg = await ai_modules.get_module_config("pronunciation")
+    model = cfg["model"]
+
+    with ai_core.module_context("pronunciation"):
+        try:
+            audio_info = _inspect_audio(raw, mime)
+        except AIError as e:
+            e.model = model
+            await ai_core.record_call(module="pronunciation", provider="gemini", model=model,
+                                      status="skipped", error=e)
+            raise
+        log.info("[pronunciation] checking %.2fs clip with %s (%s)", audio_info.get("seconds") or 0, model, accent)
+        result = await gemini_client.generate_json_with_audio(
+            _build_prompt(target, accent),
+            audio_b64=req.audio_base64,
+            mime_type=mime,
+            system=_SYSTEM,
+            model=model,
+            temperature=0,
+            max_tokens=3072,
+            response_schema=_RESPONSE_SCHEMA,
+            thinking_budget=1024,
+            timeout=45,
         )
 
     # Normalize/guard the shape so the UI can rely on it.
-    errors = result.get("errors")
-    if not isinstance(errors, list):
-        errors = []
     try:
-        score = int(result.get("score", 0))
+        score = int(round(float(result.get("score", 0))))
     except (TypeError, ValueError):
         score = 0
     score = max(0, min(100, score))
-    heard = str(result.get("heard") or "").strip()
-    is_correct = bool(result.get("is_correct"))
+    speech = result.get("speech_detected")
+    speech = True if speech is None else bool(speech)
+    if not speech:
+        score = 0
+    heard = str(result.get("heard") or "").strip()[:200]
+    is_correct = bool(result.get("is_correct")) and speech
+    verdict = str(result.get("verdict") or "").strip()[:160]
+    if not verdict:
+        raise AIError("invalid_response", "The coach's answer was incomplete. Try again.",
+                      provider="gemini", model=model)
 
-    # Record the attempt for the progress view. Best-effort — a logging
-    # failure must never break the coaching response the user is waiting on.
     try:
         await execute(
             """
@@ -184,13 +311,20 @@ async def check_pronunciation(req: CheckRequest) -> dict:
 
     return {
         "target": target,
+        "accent": accent,
+        "model": model,
+        "speech_detected": speech,
         "heard": heard,
         "is_correct": is_correct,
         "score": score,
-        "verdict": str(result.get("verdict") or "").strip(),
-        "errors": errors[:6],
-        "correct_phonetic": str(result.get("correct_phonetic") or "").strip(),
-        "tip": str(result.get("tip") or "").strip(),
+        "verdict": verdict,
+        "errors": _clean_errors(result.get("errors")),
+        "syllables_heard": result.get("syllables_heard") if isinstance(result.get("syllables_heard"), int) else None,
+        "correct_phonetic": str(result.get("correct_phonetic") or "").strip()[:120],
+        "ipa": str(result.get("ipa") or "").strip()[:120],
+        "stress": str(result.get("stress") or "").strip()[:160],
+        "accent_note": str(result.get("accent_note") or "").strip()[:240],
+        "tip": str(result.get("tip") or "").strip()[:240],
     }
 
 

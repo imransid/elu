@@ -33,7 +33,7 @@ from typing import Any, Optional
 
 import config
 from db.connection import execute, fetch_all, fetch_one
-from workers import send_quota, sender, sequences
+from workers import email_accounts, message_templates, send_quota, sender, sequences
 
 # From display-name falls back to the operator's real signature name so the
 # "From" always matches the body sign-off (never a hardcoded "Alex").
@@ -77,13 +77,24 @@ def _filter_clause(
     country: Optional[str],
     business_type: Optional[str],
     search: Optional[str],
+    pipeline_run_id: Optional[int] = None,
+    lead_ids: Optional[list[int]] = None,
 ) -> tuple[str, list[Any]]:
     """Build a parametrised WHERE clause for a query that already aliases
     the `leads` table as `l` and the most-recent email row as `e`.
-    Returns (sql_fragment, params)."""
+    Returns (sql_fragment, params).
+
+    ``pipeline_run_id`` scopes to one saved search list and ``lead_ids`` to
+    an explicit selection (both used by the Send Mail screen)."""
     parts: list[str] = []
     params: list[Any] = []
 
+    if pipeline_run_id:
+        params.append(int(pipeline_run_id))
+        parts.append(f"l.pipeline_run_id = ${len(params)}")
+    if lead_ids:
+        params.append([int(i) for i in lead_ids])
+        parts.append(f"l.id = ANY(${len(params)}::int[])")
     if country:
         params.append(country)
         parts.append(f"l.country = ${len(params)}")
@@ -93,7 +104,11 @@ def _filter_clause(
     if search:
         params.append(f"%{search}%")
         i = len(params)
-        parts.append(f"(l.business_name ILIKE ${i} OR l.email ILIKE ${i} OR l.name ILIKE ${i})")
+        # Same fields as the dashboard search, so Send Mail targets what's on screen.
+        parts.append(
+            f"(l.business_name ILIKE ${i} OR l.email ILIKE ${i} "
+            f"OR l.name ILIKE ${i} OR l.phone ILIKE ${i})"
+        )
     if status:
         # Match the dashboard's semantics: filter by latest email's status.
         params.append(status)
@@ -112,8 +127,14 @@ async def build_audience_preview(
     country: Optional[str] = None,
     business_type: Optional[str] = None,
     search: Optional[str] = None,
+    pipeline_run_id: Optional[int] = None,
+    lead_ids: Optional[list[int]] = None,
+    template_id: Optional[int] = None,
 ) -> dict:
     """Counts what would happen if we ran the bulk send now.
+
+    With ``template_id`` the message is a saved template rather than each
+    lead's draft, so "ready" means a valid address and not yet contacted.
 
     Buckets:
       matching      — leads matching the filter at all (the audience size)
@@ -127,6 +148,7 @@ async def build_audience_preview(
     where, params = _filter_clause(
         status=status, country=country,
         business_type=business_type, search=search,
+        pipeline_run_id=pipeline_run_id, lead_ids=lead_ids,
     )
     where_sql = f"WHERE {where}" if where else ""
 
@@ -140,7 +162,11 @@ async def build_audience_preview(
                (
                    SELECT COUNT(*) FROM emails
                    WHERE lead_id = l.id AND status = 'draft'
-               )::int AS draft_count
+               )::int AS draft_count,
+               EXISTS (
+                   SELECT 1 FROM emails
+                   WHERE lead_id = l.id AND status IN ('sent', 'opened', 'replied')
+               ) AS contacted
         FROM leads l
         LEFT JOIN LATERAL (
             SELECT status FROM emails WHERE lead_id = l.id
@@ -152,7 +178,7 @@ async def build_audience_preview(
     )
 
     matching = len(rows)
-    no_email = invalid = no_draft = ready = drafts_ready = 0
+    no_email = invalid = no_draft = contacted = ready = drafts_ready = 0
 
     for r in rows:
         em = (r["email"] or "").strip()
@@ -161,6 +187,13 @@ async def build_audience_preview(
             no_email += 1
         elif not is_valid_email(em):
             invalid += 1
+        elif template_id:
+            # One templated email per lead, never to someone already emailed.
+            if r["contacted"]:
+                contacted += 1
+            else:
+                ready += 1
+                drafts_ready += 1
         elif not has_draft:
             no_draft += 1
         else:
@@ -173,6 +206,7 @@ async def build_audience_preview(
         "no_email": no_email,
         "invalid_email": invalid,
         "no_draft": no_draft,
+        "already_contacted": contacted,
         "drafts_ready": drafts_ready,
     }
 
@@ -195,12 +229,13 @@ class BulkJob:
         "matching", "ready", "skipped_no_email", "skipped_invalid", "skipped_no_draft",
         "sent", "failed", "in_flight",
         "current_lead", "log", "rate_per_min", "daily_cap",
-        "track_open", "track_reply", "from_name",
+        "track_open", "track_reply", "from_name", "account_id",
         "task", "_log_seq",
     )
 
     def __init__(self, *, filter_: dict, rate_per_min: int, daily_cap: int,
-                 track_open: bool, track_reply: bool, from_name: str):
+                 track_open: bool, track_reply: bool, from_name: str,
+                 account_id: int = 0):
         self.id = secrets.token_urlsafe(9)
         self.filter = filter_
         self.started_at = time.time()
@@ -224,6 +259,7 @@ class BulkJob:
         self.track_open = track_open
         self.track_reply = track_reply
         self.from_name = from_name
+        self.account_id = account_id    # 0 = .env Default, else email_accounts.id
         self.task: Optional[asyncio.Task] = None
 
     def append_log(self, level: str, message: str) -> None:
@@ -304,6 +340,8 @@ async def _drafts_for_filter(filter_: dict) -> list[dict]:
         country=filter_.get("country"),
         business_type=filter_.get("business_type"),
         search=filter_.get("search"),
+        pipeline_run_id=filter_.get("pipeline_run_id"),
+        lead_ids=filter_.get("lead_ids"),
     )
     where_sql = f"AND {where}" if where else ""
 
@@ -329,19 +367,107 @@ async def _drafts_for_filter(filter_: dict) -> list[dict]:
     )
 
 
+async def _template_items_for_filter(filter_: dict, template: dict) -> list[dict]:
+    """Template mode: one rendered message per matching lead that hasn't been
+    emailed yet. ``email_id`` is the lead's pending draft (if any) — sending
+    consumes it, so the lead can't later get its AI draft as a second cold
+    email. Same row shape as ``_drafts_for_filter``."""
+    where, params = _filter_clause(
+        status=filter_.get("status"),
+        country=filter_.get("country"),
+        business_type=filter_.get("business_type"),
+        search=filter_.get("search"),
+        pipeline_run_id=filter_.get("pipeline_run_id"),
+        lead_ids=filter_.get("lead_ids"),
+    )
+    where_sql = f"AND {where}" if where else ""
+
+    rows = await fetch_all(
+        f"""
+        SELECT l.id AS lead_id, l.email, l.business_name, l.name, l.city,
+               l.country, l.website, l.business_type,
+               (SELECT id FROM emails WHERE lead_id = l.id AND status = 'draft'
+                ORDER BY created_at DESC LIMIT 1) AS email_id
+        FROM leads l
+        LEFT JOIN LATERAL (
+            SELECT status FROM emails WHERE lead_id = l.id
+            ORDER BY created_at DESC LIMIT 1
+        ) e ON true
+        WHERE NOT EXISTS (
+                SELECT 1 FROM emails c
+                WHERE c.lead_id = l.id AND c.status IN ('sent', 'opened', 'replied')
+              )
+          AND NOT EXISTS (
+                SELECT 1 FROM suppressed_recipients sr
+                WHERE sr.email = lower(l.email)
+              )
+          {where_sql}
+        ORDER BY l.id ASC
+        """,
+        *params,
+    )
+    return [
+        {
+            **dict(r),
+            "subject": message_templates.render(template["subject"], r),
+            "body": message_templates.render(template["body"], r),
+        }
+        for r in rows
+    ]
+
+
+async def _record_sent(item: dict, result, track_open: bool) -> None:
+    """Mark a delivered message as sent: update its draft row, or insert a
+    new row when the lead had no draft (template mode)."""
+    pixel_id = result.tracking_pixel_id if track_open else None
+    if item["email_id"]:
+        await execute(
+            """
+            UPDATE emails
+            SET subject = $1, body = $2, status = 'sent', sent_at = NOW(),
+                message_id = $3, tracking_pixel_id = $4
+            WHERE id = $5
+            """,
+            item["subject"], item["body"], result.message_id, pixel_id, item["email_id"],
+        )
+    else:
+        await execute(
+            """
+            INSERT INTO emails
+                (lead_id, subject, body, status, sent_at, message_id, tracking_pixel_id)
+            VALUES ($1, $2, $3, 'sent', NOW(), $4, $5)
+            """,
+            item["lead_id"], item["subject"], item["body"], result.message_id, pixel_id,
+        )
+
+
 async def _run_job(job: BulkJob) -> None:
     """The actual send loop. Cooperative — checks for cancellation
     between every send so the user can pause cleanly."""
     job.status = "running"
     job.append_log("info", f"Starting bulk send · filter={job.filter}")
 
-    if not sender.is_configured():
+    try:
+        smtp_cfg = await email_accounts.resolve_smtp_cfg(job.account_id)
+    except (sender.SenderNotConfigured, ValueError) as e:
         job.status = "failed"
         job.finished_at = time.time()
-        job.append_log("err", "SMTP credentials missing. Configure in .env first.")
+        job.append_log("err", f"SMTP not configured: {e}")
         return
+    job.append_log("info", f"Sending from {smtp_cfg['email']}")
 
-    drafts = await _drafts_for_filter(job.filter)
+    template_id = job.filter.get("template_id")
+    if template_id:
+        template = await message_templates.get(template_id)
+        if not template:
+            job.status = "failed"
+            job.finished_at = time.time()
+            job.append_log("err", "Message template not found — it may have been deleted.")
+            return
+        job.append_log("info", f"Using template “{template['name']}”")
+        drafts = await _template_items_for_filter(job.filter, template)
+    else:
+        drafts = await _drafts_for_filter(job.filter)
     job.matching = len(drafts)
 
     # Pre-flight email validation. We bucket every draft now so the UI
@@ -403,26 +529,19 @@ async def _run_job(job: BulkJob) -> None:
                     # off, send_email ships no pixel and sends plaintext-only (was a
                     # no-op that fired a hidden pixel regardless).
                     track_open=job.track_open,
+                    cfg=smtp_cfg,
                 )
                 # Physically delivered — a failure past here is bookkeeping, not a
                 # delivery failure, so don't flip it to 'failed' or refund the slot.
                 sent_ok = True
                 job.sent += 1
-                await execute(
-                    """
-                    UPDATE emails
-                    SET status = 'sent', sent_at = NOW(),
-                        message_id = $1,
-                        tracking_pixel_id = CASE WHEN $2 THEN $3 ELSE NULL END
-                    WHERE id = $4
-                    """,
-                    result.message_id,
-                    job.track_open,
-                    result.tracking_pixel_id,
-                    draft["email_id"],
-                )
+                await _record_sent(draft, result, job.track_open)
                 # Enroll the lead in a follow-up sequence (no-op if disabled).
-                await sequences.enroll(draft["lead_id"], from_name=job.from_name)
+                # Follow-ups always go out from the .env Default account, so a
+                # lead first emailed from another account isn't enrolled —
+                # its follow-ups would arrive from a different address.
+                if not job.account_id:
+                    await sequences.enroll(draft["lead_id"], from_name=job.from_name)
                 job.append_log(
                     "ok",
                     f"Sent → {draft['business_name']} <{draft['email']}>",
@@ -440,10 +559,11 @@ async def _run_job(job: BulkJob) -> None:
                         "err",
                         f"FAIL {draft['business_name']}: {e}",
                     )
-                    await execute(
-                        "UPDATE emails SET status='failed' WHERE id=$1",
-                        draft["email_id"],
-                    )
+                    if draft["email_id"]:
+                        await execute(
+                            "UPDATE emails SET status='failed' WHERE id=$1",
+                            draft["email_id"],
+                        )
                 else:
                     # Delivered; a post-send bookkeeping step threw. Keep it 'sent'
                     # and keep the slot.
@@ -489,6 +609,7 @@ def spawn_bulk_status_send(
     track_open: bool = True,
     track_reply: bool = True,
     from_name: Optional[str] = None,
+    account_id: int = 0,
 ) -> BulkJob:
     """Create + register + start a job. Returns the BulkJob immediately;
     the modal polls /progress for live updates."""
@@ -499,6 +620,7 @@ def spawn_bulk_status_send(
         track_open=track_open,
         track_reply=track_reply,
         from_name=from_name or _SENDER_NAME,
+        account_id=account_id,
     )
     JOBS[job.id] = job
     job.task = asyncio.create_task(_run_job(job), name=f"bulk-status-{job.id}")

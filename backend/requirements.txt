@@ -7,6 +7,7 @@
 # --- Web Framework ---
 fastapi==0.115.0           # REST API framework (lightweight, async)
 uvicorn[standard]==0.30.0  # ASGI server to run FastAPI
+python-multipart>=0.0.9    # Form/file uploads (UploadFile in routers/backup.py etc.)
 
 # --- Database ---
 asyncpg==0.30.0            # Async PostgreSQL driver (fast, native)
