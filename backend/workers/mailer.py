@@ -25,8 +25,9 @@ falls back to port-number convention. Override via ``SMTP_USE_SSL`` env.
 Public surface
 --------------
 ``check_connection() -> ConnectionStatus``
-``list_unread(limit=50) -> list[InboxMessage]``
-``get_message(uid) -> Optional[InboxMessage]``  # full body
+``list_inbox(limit=50, unread_only=False) -> list[InboxMessage]``
+``list_sent(limit=50) -> list[InboxMessage]``
+``get_message(uid) -> Optional[InboxMessage]``  # full body; marks inbox mail read
 ``send_manual_email(to, subject, body, *, from_name, attachments,
                     signature) -> ManualSendResult``
 ``get_signature() -> str``
@@ -303,7 +304,28 @@ def _decode_header_value(raw: Optional[str]) -> str:
         return raw.strip()
 
 
+# HTML-only mail: <head>/<style>/<script> contents and comments are dropped
+# whole (their CSS used to leak into previews as "#outlook a { padding:0 }"),
+# and block ends become line breaks so the reader keeps the paragraphs.
+_HTML_DROP_RE = re.compile(r"<(head|style|script|title)\b[^>]*>.*?</\1\s*>|<!--.*?-->", re.I | re.S)
+_HTML_BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|div|tr|li|h[1-6]|table|blockquote)\s*>", re.I)
+# Zero-width / invisible padding that marketing mail stuffs into previews.
+_INVISIBLE_RE = re.compile(r"[​-‏͏⁠﻿­]")
+
+
+def _html_to_text(html_body: str) -> str:
+    text = _HTML_DROP_RE.sub(" ", html_body)
+    text = _HTML_BREAK_RE.sub("\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return html.unescape(text)
+
+
 def _extract_text_body(msg: EmailMessage, max_len: int = 200) -> str:
+    """Plain-text body (HTML converted when there's no text part).
+
+    ``max_len`` > 0 gives a one-line preview of at most that length; 0 gives
+    the full body with its line breaks kept for the reading pane.
+    """
     plain: Optional[str] = None
     html_body: Optional[str] = None
     for part in msg.walk():
@@ -322,14 +344,16 @@ def _extract_text_body(msg: EmailMessage, max_len: int = 200) -> str:
             except Exception:  # noqa: BLE001
                 pass
 
-    body = plain or html_body or ""
-    if not plain and html_body:
-        body = re.sub(r"<[^>]+>", " ", html_body)
-        body = html.unescape(body)
-    body = re.sub(r"\s+", " ", body).strip()
-    if max_len and len(body) > max_len:
-        body = body[: max_len - 1] + "…"
-    return body
+    body = plain or (_html_to_text(html_body) if html_body else "")
+    body = _INVISIBLE_RE.sub("", body)
+    if max_len:
+        body = re.sub(r"\s+", " ", body).strip()
+        if len(body) > max_len:
+            body = body[: max_len - 1] + "…"
+        return body
+    # Full body: tidy each line, keep paragraphs (at most one blank line).
+    lines = [re.sub(r"[ \t ]+", " ", ln).strip() for ln in body.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _full_text_body(msg: EmailMessage) -> str:
@@ -450,12 +474,16 @@ def _find_sent_mailbox(client) -> Optional[str]:
     return None
 
 
-def _list_messages_sync(limit: int, cfg: Optional[dict], *, folder: str) -> list[InboxMessage]:
-    """List previews from INBOX (unread) or the Sent folder (all).
+def _list_messages_sync(
+    limit: int, cfg: Optional[dict], *, folder: str, unread_only: bool = False,
+) -> list[InboxMessage]:
+    """List previews from INBOX or the Sent folder, newest first.
 
-    ``folder`` is "inbox" or "sent". One code path for both so the
-    fetch/parse stays identical — only the mailbox, search criteria, and
-    which address we surface differ.
+    ``folder`` is "inbox" or "sent". The inbox lists recent mail read or not
+    (each row's ``unread`` comes from the server's \\Seen flag) unless
+    ``unread_only``. It used to list UNSEEN only, so anything already read —
+    here or in Gmail — vanished and a busy mailbox showed as empty. One code
+    path for both folders so the fetch/parse stays identical.
     """
     if cfg is None:
         cfg = _imap_config()
@@ -478,11 +506,19 @@ def _list_messages_sync(limit: int, cfg: Optional[dict], *, folder: str) -> list
                 criteria = "ALL"
             else:
                 client.select("INBOX", readonly=True)
-                criteria = "UNSEEN"
+                criteria = "UNSEEN" if unread_only else "ALL"
             status, data = client.uid("SEARCH", None, criteria)
             if status != "OK":
                 return []
             uids = (data[0] or b"").split()
+            unseen: set[str] = set()
+            if not is_sent:
+                if unread_only:
+                    unseen = {u.decode() for u in uids}
+                else:
+                    st, ud = client.uid("SEARCH", None, "UNSEEN")
+                    if st == "OK":
+                        unseen = {u.decode() for u in (ud[0] or b"").split()}
             uids = list(reversed(uids))[:limit]
             if not uids:
                 return []
@@ -494,7 +530,7 @@ def _list_messages_sync(limit: int, cfg: Optional[dict], *, folder: str) -> list
                 if not uid_str:
                     continue  # a row that can't be opened is no use
                 summary = _summary_from_message(
-                    uid_str, body_bytes, address_header, unread=not is_sent
+                    uid_str, body_bytes, address_header, unread=uid_str in unseen
                 )
                 if summary:
                     msgs.append(summary)
@@ -513,14 +549,19 @@ def _list_messages_sync(limit: int, cfg: Optional[dict], *, folder: str) -> list
     return msgs
 
 
-async def list_unread(limit: int = 50, account_id: Optional[int] = None) -> list[InboxMessage]:
+async def list_inbox(
+    limit: int = 50, account_id: Optional[int] = None, *, unread_only: bool = False,
+) -> list[InboxMessage]:
+    """Recent INBOX messages (read and unread), or only unread ones."""
     try:
         cfg = await email_accounts.resolve_imap_cfg(account_id)
     except ValueError:
         cfg = None
     return await asyncio.to_thread(
-        _list_messages_sync, max(1, min(limit, 200)), cfg, folder="inbox"
+        _list_messages_sync, max(1, min(limit, 200)), cfg,
+        folder="inbox", unread_only=unread_only,
     )
+
 
 
 async def list_sent(limit: int = 50, account_id: Optional[int] = None) -> list[InboxMessage]:
@@ -554,13 +595,19 @@ def _get_message_sync(
                     return None
                 client.select(_quote_mailbox(mailbox), readonly=True)
             else:
-                client.select("INBOX", readonly=True)
+                # Read-write: opening a message marks it read, like any mail app.
+                client.select("INBOX")
             status, data = client.uid("FETCH", uid.encode(), "(BODY.PEEK[])")
             if status != "OK" or not data or not data[0]:
                 return None
             body_bytes = data[0][1]
             if not isinstance(body_bytes, (bytes, bytearray)):
                 return None
+            if not is_sent:
+                try:
+                    client.uid("STORE", uid.encode(), "+FLAGS", "(\\Seen)")
+                except Exception as e:  # noqa: BLE001 — reading still works
+                    log.info("[mailer] could not mark %s read: %s", uid, e)
             parsed = stdlib_email.message_from_bytes(body_bytes, policy=policy.default)
             addr_name, addr_email = parseaddr(parsed.get(address_header, ""))
             full_body = _full_text_body(parsed)
@@ -571,7 +618,7 @@ def _get_message_sync(
                 subject=_decode_header_value(parsed.get("Subject", "")) or "(no subject)",
                 date=_parse_date(parsed),
                 preview=(full_body[:200] + "…") if len(full_body) > 200 else full_body,
-                unread=not is_sent,
+                unread=False,
                 body=full_body,
             )
         finally:

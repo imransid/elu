@@ -1,6 +1,7 @@
 /**
  * EluInstnt — Pipeline Live View
- * Shows real-time progress of a running pipeline.
+ * Shows real-time progress of a running pipeline. Stages and counts sit in
+ * one row; the leads table (and its CSV) uses the shared lead columns.
  *
  * Polling strategy: 1.5s while running, immediate one-shot refresh on
  * terminal transitions, then the interval is cleared so we stop hammering
@@ -15,6 +16,7 @@ import {
   ArrowLeft,
   Brain,
   CheckCircle,
+  Download,
   Filter,
   Loader2,
   Mail,
@@ -22,7 +24,8 @@ import {
   Send,
   X,
 } from 'lucide-react';
-import { cancelPipeline, getPipelineRun } from '../api/client.js';
+import { cancelPipeline, exportLeadsCsv, getPipelineRun } from '../api/client.js';
+import { ColumnsMenu, useLeadColumns } from '../lib/leadColumns.jsx';
 
 const STAGES = [
   { key: 'scraping', label: 'Scraping', icon: Search, color: 'var(--color-accent-blue)' },
@@ -40,6 +43,7 @@ export default function PipelineLive() {
   const [run, setRun] = useState(null);
   const [leads, setLeads] = useState([]);
   const [cancelling, setCancelling] = useState(false);
+  const columns = useLeadColumns();
 
   const fetchIdRef = useRef(0);
   const fetchData = useCallback(async () => {
@@ -82,6 +86,17 @@ export default function PipelineLive() {
     };
   }, [fetchData, run?.status]);
 
+  const [downloading, setDownloading] = useState(false);
+  const handleDownload = async () => {
+    setDownloading(true);
+    try {
+      await exportLeadsCsv({ pipelineRunId: id, columns: columns.ids });
+    } catch (err) {
+      window.alert(`Download failed: ${err.message}`);
+    }
+    setDownloading(false);
+  };
+
   const handleCancel = async () => {
     setCancelling(true);
     try {
@@ -110,7 +125,7 @@ export default function PipelineLive() {
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <button className="btn btn-ghost" onClick={() => navigate('/leads')} style={{ padding: '6px' }} aria-label="Back">
+          <button className="btn btn-ghost" onClick={() => navigate('/pipeline/new?tab=running')} style={{ padding: '6px' }} aria-label="Back to running pipelines">
             <ArrowLeft size={18} />
           </button>
           <div>
@@ -178,92 +193,117 @@ export default function PipelineLive() {
         </div>
       )}
 
+      {/* Stages and counts share one row (wraps on a narrow window). */}
       <div style={{
         display: 'flex',
-        gap: '4px',
-        padding: '16px 20px',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        rowGap: 12,
+        padding: '14px 8px',
         background: 'var(--color-surface-150)',
         borderRadius: 'var(--radius-lg)',
         border: '1px solid var(--color-surface-300)',
       }}>
-        {STAGES.map((stage, idx) => {
-          const isActive = idx === currentStage && isRunning;
-          const isDone = idx < currentStage || run?.status === 'completed';
-          return (
-            <div key={stage.key} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
-              <div style={{
-                width: 36, height: 36, borderRadius: '50%',
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-                background: isDone ? stage.color : isActive ? `${stage.color}33` : 'var(--color-surface-300)',
-                color: isDone ? 'white' : isActive ? stage.color : 'var(--color-text-muted)',
-              }}>
-                {isActive ? (
-                  <motion.div animate={{ rotate: 360 }} transition={{ repeat: Infinity, duration: 1, ease: 'linear' }}>
-                    <Loader2 size={18} />
-                  </motion.div>
-                ) : isDone ? (
-                  <CheckCircle size={18} />
-                ) : (
-                  <stage.icon size={18} />
-                )}
+        <div style={{ display: 'flex', flex: '1 1 380px' }}>
+          {STAGES.map((stage, idx) => {
+            const isActive = idx === currentStage && isRunning;
+            const isDone = idx < currentStage || run?.status === 'completed';
+            return (
+              <div key={stage.key} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
+                <div style={{
+                  width: 34, height: 34, borderRadius: '50%',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  background: isDone ? stage.color : isActive ? `${stage.color}33` : 'var(--color-surface-300)',
+                  color: isDone ? 'white' : isActive ? stage.color : 'var(--color-text-muted)',
+                }}>
+                  {isActive ? (
+                    <motion.div animate={{ rotate: 360 }} transition={{ repeat: Infinity, duration: 1, ease: 'linear' }}>
+                      <Loader2 size={17} />
+                    </motion.div>
+                  ) : isDone ? (
+                    <CheckCircle size={17} />
+                  ) : (
+                    <stage.icon size={17} />
+                  )}
+                </div>
+                <span style={{
+                  fontSize: '11px',
+                  fontWeight: isActive ? 600 : 400,
+                  color: isActive ? 'var(--color-text-primary)' : isDone ? stage.color : 'var(--color-text-muted)',
+                }}>
+                  {stage.label}
+                </span>
               </div>
-              <span style={{
-                fontSize: '11px',
-                fontWeight: isActive ? 600 : 400,
-                color: isActive ? 'var(--color-text-primary)' : isDone ? stage.color : 'var(--color-text-muted)',
-              }}>
-                {stage.label}
-              </span>
+            );
+          })}
+        </div>
+
+        <div aria-hidden="true" style={{ width: 1, alignSelf: 'stretch', background: 'var(--color-surface-300)' }} />
+
+        <div style={{ display: 'flex', flex: '1 1 380px' }}>
+          {[
+            { label: 'Scraped', value: run?.leads_scraped || 0, color: 'var(--color-accent-blue)' },
+            {
+              label: 'Pruned',
+              value: run?.leads_dropped || 0,
+              color: 'var(--color-text-secondary)',
+              hint: 'Leads auto-removed because they had no website AND no email — nothing for us to act on.',
+              icon: Filter,
+            },
+            { label: 'Analyzed', value: run?.leads_analyzed || 0, color: 'var(--color-brand-500)' },
+            { label: 'Sent', value: run?.emails_sent || 0, color: 'var(--color-accent-green)' },
+          ].map((s) => (
+            <div key={s.label} style={{ flex: 1, textAlign: 'center' }} title={s.hint || undefined}>
+              <div style={{ fontSize: '24px', fontWeight: 700, lineHeight: 1.15, color: s.color }}>{s.value}</div>
+              <div
+                style={{
+                  fontSize: '11px',
+                  color: 'var(--color-text-tertiary)',
+                  marginTop: '4px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                }}
+              >
+                {s.icon ? <s.icon size={11} /> : null}
+                {s.label}
+              </div>
             </div>
-          );
-        })}
+          ))}
+        </div>
       </div>
 
-      <div style={{ display: 'flex', gap: '12px' }}>
-        {[
-          { label: 'Scraped', value: run?.leads_scraped || 0, color: 'var(--color-accent-blue)' },
-          {
-            label: 'Pruned',
-            value: run?.leads_dropped || 0,
-            color: 'var(--color-text-secondary)',
-            hint: 'Leads auto-removed because they had no website AND no email — nothing for us to act on.',
-            icon: Filter,
-          },
-          { label: 'Analyzed', value: run?.leads_analyzed || 0, color: 'var(--color-brand-500)' },
-          { label: 'Sent', value: run?.emails_sent || 0, color: 'var(--color-accent-green)' },
-        ].map((s) => (
-          <div
-            key={s.label}
-            className="glass-card"
-            style={{ flex: 1, textAlign: 'center' }}
-            title={s.hint || undefined}
-          >
-            <div style={{ fontSize: '28px', fontWeight: 700, color: s.color }}>{s.value}</div>
-            <div
-              style={{
-                fontSize: '11px',
-                color: 'var(--color-text-tertiary)',
-                marginTop: '2px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 4,
-              }}
-            >
-              {s.icon ? <s.icon size={11} /> : null}
-              {s.label}
-            </div>
-          </div>
-        ))}
+      {/* Table toolbar: the shared Columns choice also shapes the CSV. */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: -8 }}>
+        <span style={{ flex: 1, fontSize: 13, color: 'var(--color-text-tertiary)' }}>
+          <strong style={{ color: 'var(--color-text-primary)' }}>{leads.length}</strong> leads
+        </span>
+        <ColumnsMenu columns={columns} />
+        <button
+          className="btn btn-secondary"
+          onClick={handleDownload}
+          disabled={downloading || leads.length === 0}
+          title="Download these leads as CSV, with the columns shown"
+        >
+          {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+          Download CSV
+        </button>
       </div>
 
       <div style={{ flex: 1, overflow: 'auto', borderRadius: 'var(--radius-lg)', border: '1px solid var(--color-surface-300)', background: 'var(--color-surface-100)' }}>
         <table className="data-table">
-          <thead><tr><th>Business</th><th>Email</th><th>Phone</th><th>Website</th></tr></thead>
+          <thead>
+            <tr>
+              {columns.shown.map((c) => (
+                <th key={c.id}>{c.label}</th>
+              ))}
+            </tr>
+          </thead>
           <tbody>
             {leads.length === 0 ? (
               <tr>
-                <td colSpan={4} style={{ textAlign: 'center', padding: '40px', color: 'var(--color-text-muted)' }}>
+                <td colSpan={columns.shown.length} style={{ textAlign: 'center', padding: '40px', color: 'var(--color-text-muted)' }}>
                   {isRunning ? (
                     // Scraping gathers every source before saving anything, so
                     // "0" for a few minutes is normal — say so, or it looks stuck.
@@ -289,12 +329,11 @@ export default function PipelineLive() {
                 onClick={() => navigate(`/leads/${lead.id}`)}
                 style={{ cursor: 'pointer' }}
               >
-                <td style={{ fontWeight: 500, color: 'var(--color-text-primary)' }}>{lead.business_name}</td>
-                <td>{lead.email || '—'}</td>
-                <td>{lead.phone || '—'}</td>
-                <td style={{ fontSize: 12, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {lead.website || '—'}
-                </td>
+                {columns.shown.map((c) => (
+                  <td key={c.id} style={{ paddingTop: 10, paddingBottom: 10 }}>
+                    {c.render(lead)}
+                  </td>
+                ))}
               </motion.tr>
             ))}
           </tbody>

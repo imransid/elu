@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 import config
 from db.connection import execute, fetch_all, fetch_one, get_pool
-from workers import email_accounts, message_templates, send_quota, sender, sequences
+from workers import email_accounts, email_html, message_templates, send_quota, sender, sequences
 from workers.bulk_status_sender import is_valid_email
 
 log = logging.getLogger("eluinstnt.send_mail")
@@ -109,13 +109,19 @@ async def delete_search_list(run_id: int):
 
 @router.get("/lists/{run_id}/leads")
 async def list_leads(run_id: int):
-    """A saved search's leads, each with its latest draft and email status."""
+    """A saved search's leads, each with its latest draft and email status.
+
+    Carries every field the shared lead columns can show (Leads screen's
+    Columns choice — src/lib/leadColumns.jsx), not just the send ones.
+    """
     run = await fetch_one("SELECT id FROM pipeline_runs WHERE id = $1", run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Search list not found")
     rows = await fetch_all(
         """
         SELECT l.id, l.business_name, l.name, l.email, l.phone, l.city, l.website,
+               l.country, l.business_type, l.whatsapp, l.compliment, l.signals,
+               l.signal_score, l.realness_score, l.realness_factors, l.created_at,
                d.id AS draft_id, d.subject AS draft_subject,
                latest.status::text AS status, latest.sent_at,
                (sr.email IS NOT NULL) AS suppressed
@@ -141,8 +147,12 @@ async def list_leads(run_id: int):
             {
                 **{k: r[k] for k in (
                     "id", "business_name", "name", "email", "phone", "city", "website",
+                    "country", "business_type", "whatsapp", "compliment", "signals",
+                    "signal_score", "realness_score", "realness_factors",
                     "draft_id", "draft_subject", "status", "suppressed",
                 )},
+                "email_status": r["status"],
+                "created_at": _iso(r["created_at"]),
                 "sent_at": _iso(r["sent_at"]),
                 "valid_email": is_valid_email((r["email"] or "").strip()),
             }
@@ -251,6 +261,11 @@ class TemplateBody(BaseModel):
     body: str = Field(..., min_length=1)
 
 
+def _clean_body(body: str) -> str:
+    """Rich-editor (HTML) bodies are stored sanitized; plain text as typed."""
+    return email_html.sanitize(body) if email_html.looks_like_html(body) else body
+
+
 def _template_out(row) -> dict:
     return {
         "id": row["id"],
@@ -277,7 +292,7 @@ async def create_template(body: TemplateBody):
         INSERT INTO message_templates (name, subject, body)
         VALUES ($1, $2, $3) RETURNING *
         """,
-        body.name.strip(), body.subject.strip(), body.body,
+        body.name.strip(), body.subject.strip(), _clean_body(body.body),
     )
     return {"template": _template_out(row)}
 
@@ -290,7 +305,7 @@ async def update_template(template_id: int, body: TemplateBody):
         SET name = $1, subject = $2, body = $3, updated_at = NOW()
         WHERE id = $4 RETURNING *
         """,
-        body.name.strip(), body.subject.strip(), body.body, template_id,
+        body.name.strip(), body.subject.strip(), _clean_body(body.body), template_id,
     )
     if not row:
         raise HTTPException(status_code=404, detail="Template not found")

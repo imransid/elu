@@ -310,7 +310,7 @@ async def _draft_and_store_reply(email_row: dict, reply_body: str, intent: str) 
             business_name=(lead or {}).get("business_name") or "there",
             business_type=(lead or {}).get("business_type"),
             our_subject=email_row.get("subject") or "",
-            our_body=email_row.get("body") or "",
+            our_body=_as_text(email_row.get("body")),
             reply_text=reply_body,
             reply_intent=intent,
             proof_metrics=await _proof_metrics_setting(),
@@ -323,6 +323,14 @@ async def _draft_and_store_reply(email_row: dict, reply_body: str, intent: str) 
             log.info("[tracker] drafted suggested reply for email_id=%s", email_row["id"])
     except Exception as e:  # noqa: BLE001
         log.warning("[tracker] draft suggested reply failed: %s", e)
+
+
+def _as_text(body: Optional[str]) -> str:
+    """Sent bodies can be rich-template HTML; the AI writer (reply drafts,
+    winning few-shot examples) should only ever see plain text."""
+    from workers import email_html
+    body = body or ""
+    return email_html.to_plaintext(email_html.sanitize(body)) if email_html.looks_like_html(body) else body
 
 
 async def _store_as_winners(email_ids: list[int], sentiment: str = "positive") -> None:
@@ -360,7 +368,7 @@ async def _store_as_winners(email_ids: list[int], sentiment: str = "positive") -
                 row["email_id"],
                 (row.get("business_type") or "unknown").strip() or "unknown",
                 row.get("subject") or "",
-                row.get("body") or "",
+                _as_text(row.get("body")),
                 sentiment,
             )
             log.info(

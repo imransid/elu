@@ -2,9 +2,14 @@
  * AutoPP — daily client-attracting social-post engine
  * ====================================================
  * Three tabs (in-screen tab bar, mirrors Quirlbot):
- *   1. Dashboard — posts today/total, next scheduled + enabled toggle, recent posts
- *   2. Compose   — Run now / Dry run / Preview week; shows generated text + image
- *   3. Settings  — post time, post mode, content mode, writer LLM, enabled toggle
+ *   1. Dashboard — stat tiles (Leads-screen style), recent posts, and Setup /
+ *                  Connections summaries with shortcuts into Settings
+ *   2. Compose   — post preview card + Generate (Run now / Dry run / Preview
+ *                  week) and the current setup beside it
+ *   3. Settings  — section menu like the app's Settings screen: Schedule,
+ *                  Content engine (+ API keys), LinkedIn & Facebook, Make &
+ *                  Zapier, Post library — one section at a time, paired
+ *                  panels side by side
  *
  * Talks to /api/autopp/* via the thin wrappers in api/client.js. Text generation
  * runs server-side through the shared llm_client (cost-tracked, budget-aware).
@@ -64,6 +69,7 @@ import {
   disconnectFacebook,
   autoPPConnectStartUrl,
 } from "../api/client.js";
+import SegmentedControl from "../components/Segmented.jsx";
 
 const API_BASE = "http://127.0.0.1:8000";
 
@@ -210,51 +216,164 @@ function fmtTime(iso) {
   }
 }
 
-// --- DASHBOARD tab --------------------------------------------------------
+// --- layout building blocks (match the rest of the app) ---------------------
 
-function StatCard({ label, value, sub, accent }) {
+// Stat tile in the Leads screen's style: tinted icon square + value + label.
+function StatTile({ icon: Icon, color, value, label, children }) {
   return (
-    <div className="glass-card" style={{ flex: 1, minWidth: 0 }}>
+    <div className="glass-card" style={{ display: "flex", alignItems: "center", gap: "12px", padding: "14px 16px", minWidth: 0 }}>
       <div
         style={{
-          fontSize: "11px",
-          fontWeight: 600,
-          textTransform: "uppercase",
-          letterSpacing: "0.5px",
-          color: "var(--color-text-muted)",
+          width: 38,
+          height: 38,
+          borderRadius: "var(--radius-md)",
+          background: `color-mix(in srgb, ${color} 14%, transparent)`,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          color,
+          flexShrink: 0,
         }}
       >
-        {label}
+        <Icon size={18} />
       </div>
-      <div
-        style={{
-          fontSize: "28px",
-          fontWeight: 700,
-          color: accent || "var(--color-text-primary)",
-          marginTop: "6px",
-          lineHeight: 1.1,
-        }}
-      >
-        {value}
-      </div>
-      {sub && (
+      <div style={{ flex: 1, minWidth: 0 }}>
         <div
           style={{
-            fontSize: "12px",
-            color: "var(--color-text-secondary)",
-            marginTop: "4px",
+            fontSize: "20px",
+            fontWeight: 700,
+            color: "var(--color-text-primary)",
+            lineHeight: 1.2,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
           }}
         >
-          {sub}
+          {value}
         </div>
-      )}
+        <div style={{ fontSize: "11.5px", color: "var(--color-text-tertiary)" }}>{label}</div>
+      </div>
+      {children}
     </div>
   );
 }
 
-function DashboardTab() {
+// Card with the Settings-style header (icon + title + actions).
+function Panel({ icon: Icon, title, actions, children, style }) {
+  return (
+    <section className="glass-card" style={{ minWidth: 0, display: "flex", flexDirection: "column", ...style }}>
+      <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "14px" }}>
+        <Icon size={16} style={{ color: "var(--color-brand-500)", flexShrink: 0 }} />
+        <span style={{ flex: 1, fontSize: "14px", fontWeight: 600, color: "var(--color-text-primary)" }}>{title}</span>
+        {actions}
+      </div>
+      <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "12px" }}>{children}</div>
+    </section>
+  );
+}
+
+// "Label ........ value" line with an optional status dot (ok / warn / off).
+const TONE_COLOR = {
+  ok: "var(--color-accent-green)",
+  warn: "var(--color-accent-amber)",
+  off: "var(--color-text-muted)",
+};
+
+function SummaryRow({ label, value, tone }) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: "10px",
+        paddingBottom: "10px",
+        borderBottom: "1px solid var(--color-surface-200)",
+        fontSize: "12.5px",
+      }}
+    >
+      <span style={{ color: "var(--color-text-tertiary)", width: 92, flexShrink: 0 }}>{label}</span>
+      {tone && (
+        <span style={{ width: 7, height: 7, borderRadius: "50%", background: TONE_COLOR[tone], flexShrink: 0 }} />
+      )}
+      <span
+        style={{
+          flex: 1,
+          minWidth: 0,
+          color: "var(--color-text-primary)",
+          fontWeight: 500,
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+        title={typeof value === "string" ? value : undefined}
+      >
+        {value}
+      </span>
+    </div>
+  );
+}
+
+function EmptyState({ icon: Icon, title, text, spin = false, children }) {
+  return (
+    <div
+      style={{
+        flex: 1,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: "8px",
+        padding: "48px 24px",
+        textAlign: "center",
+      }}
+    >
+      <div
+        style={{
+          width: 44,
+          height: 44,
+          borderRadius: "50%",
+          display: "grid",
+          placeItems: "center",
+          background: "var(--color-surface-200)",
+          color: "var(--color-text-tertiary)",
+        }}
+      >
+        <Icon size={20} className={spin ? "animate-spin" : undefined} />
+      </div>
+      {title && <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--color-text-primary)" }}>{title}</div>}
+      {text && (
+        <div style={{ fontSize: "12.5px", color: "var(--color-text-tertiary)", maxWidth: 380, lineHeight: 1.5 }}>{text}</div>
+      )}
+      {children}
+    </div>
+  );
+}
+
+const POST_MODE_INFO = {
+  draft: { label: "Draft only", note: "Saved for review — nothing is published" },
+  make: { label: "Make.com", note: "Published through your Make webhook" },
+  zapier: { label: "Zapier", note: "Published through your Zapier webhook" },
+  ayrshare: { label: "Ayrshare", note: "Published through Ayrshare" },
+  official: { label: "LinkedIn / Facebook", note: "Published to your connected accounts" },
+};
+
+const capitalize = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
+
+// "09:00" → "9:00 AM" in the user's locale.
+function fmtClock(hhmm) {
+  if (!hhmm) return "";
+  const d = new Date(`1970-01-01T${hhmm}:00`);
+  return Number.isNaN(d.getTime()) ? hhmm : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+// --- DASHBOARD tab --------------------------------------------------------
+
+function DashboardTab({ onGoTo }) {
   const [stats, setStats] = useState(null);
   const [posts, setPosts] = useState([]);
+  const [settings, setSettings] = useState(null);
+  const [connections, setConnections] = useState(null);
+  const [library, setLibrary] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -270,6 +389,15 @@ function DashboardTab() {
     } finally {
       setLoading(false);
     }
+    // Setup summaries are extras: a failure here never blocks the dashboard.
+    const [st, conn, lib] = await Promise.allSettled([
+      getAutoPPSettings(),
+      getAutoPPConnections(),
+      getAutoPPLibrary(),
+    ]);
+    if (st.status === "fulfilled") setSettings(st.value);
+    if (conn.status === "fulfilled") setConnections(conn.value);
+    if (lib.status === "fulfilled") setLibrary(lib.value);
   }, []);
 
   useEffect(() => {
@@ -283,6 +411,7 @@ function DashboardTab() {
       setStats((prev) =>
         prev ? { ...prev, enabled: updated.enabled, next_run: updated.enabled ? updated.post_time : null } : prev,
       );
+      setSettings(updated);
       setError(null);
     } catch (e) {
       setError(e.response?.data?.detail || e.message || "Failed to update");
@@ -292,146 +421,221 @@ function DashboardTab() {
   };
 
   if (loading) {
-    return (
-      <div style={{ padding: "40px", textAlign: "center", color: "var(--color-text-muted)", fontSize: "13px" }}>
-        Loading dashboard…
-      </div>
-    );
+    return <EmptyState icon={RefreshCw} spin text="Loading dashboard…" />;
   }
 
+  const enabled = !!stats?.enabled;
+  const postTime = settings?.post_time || stats?.next_run;
+  const mode = POST_MODE_INFO[settings?.post_mode] || null;
+  const li = connections?.linkedin;
+  const fb = connections?.facebook;
+  const manual = settings?.gen_mode === "manual";
+
   return (
-    <>
-      <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", marginBottom: "16px" }}>
-        <StatCard label="Posts today" value={stats?.today ?? 0} />
-        <StatCard label="Total posts" value={stats?.total ?? 0} />
-        <div className="glass-card" style={{ flex: 1, minWidth: 0 }}>
-          <div
-            style={{
-              fontSize: "11px",
-              fontWeight: 600,
-              textTransform: "uppercase",
-              letterSpacing: "0.5px",
-              color: "var(--color-text-muted)",
-            }}
-          >
-            Next scheduled
-          </div>
-          <div
-            style={{
-              fontSize: "28px",
-              fontWeight: 700,
-              color: stats?.enabled ? "var(--color-text-primary)" : "var(--color-text-muted)",
-              marginTop: "6px",
-              lineHeight: 1.1,
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-            }}
-          >
-            <Clock size={20} style={{ color: "var(--color-text-tertiary)" }} />
-            {stats?.enabled ? stats?.next_run || "—" : "Off"}
-          </div>
-          <div
-            style={{
-              marginTop: "10px",
-              display: "flex",
-              alignItems: "center",
-              gap: "10px",
-              fontSize: "12px",
-              color: "var(--color-text-secondary)",
-            }}
-          >
-            <Toggle checked={!!stats?.enabled} onChange={toggleEnabled} disabled={busy} />
-            {stats?.enabled ? "Daily auto-post on" : "Daily auto-post off"}
-          </div>
-        </div>
+    <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "12px" }}>
+        <StatTile icon={Megaphone} color="var(--color-brand-500)" value={stats?.today ?? 0} label="Posts today" />
+        <StatTile icon={Library} color="var(--color-accent-blue)" value={stats?.total ?? 0} label="Total posts" />
+        <StatTile
+          icon={Clock}
+          color="var(--color-accent-amber)"
+          value={enabled ? fmtClock(postTime) || "Scheduled" : "Off"}
+          label={enabled ? "Daily auto-post" : "Daily auto-post is off"}
+        >
+          <Toggle checked={enabled} onChange={toggleEnabled} disabled={busy} />
+        </StatTile>
+        <StatTile icon={Send} color="var(--color-accent-green)" value={mode?.label || "—"} label="Post mode" />
       </div>
 
-      <div
-        className="glass-card"
-        style={{ display: "flex", flexDirection: "column", gap: "2px" }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: "8px",
-          }}
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.7fr) minmax(300px, 1fr)", gap: "16px", alignItems: "stretch" }}>
+        <Panel
+          icon={LayoutDashboard}
+          title="Recent posts"
+          actions={
+            <button type="button" className="icon-btn" onClick={refresh} title="Reload" aria-label="Reload">
+              <RefreshCw size={14} />
+            </button>
+          }
         >
-          <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>
-            Recent posts
-          </span>
-          <button type="button" className="btn btn-secondary" onClick={refresh}>
-            <RefreshCw size={14} /> Reload
-          </button>
-        </div>
-
-        {posts.length === 0 ? (
-          <div style={{ padding: "24px", textAlign: "center", color: "var(--color-text-muted)", fontSize: "13px" }}>
-            No posts yet. Use Compose → Run now to generate one.
-          </div>
-        ) : (
-          posts.map((p) => (
-            <div
-              key={p.id}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "12px",
-                padding: "10px 4px",
-                borderTop: "1px solid var(--color-surface-200)",
-              }}
-            >
-              <span style={{ fontSize: "11px", color: "var(--color-text-muted)", width: 96, flexShrink: 0 }}>
-                {fmtTime(p.created_at)}
-              </span>
-              <StatusBadge status={p.status} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                {p.topic && (
-                  <div
-                    style={{
-                      fontSize: "12px",
-                      fontWeight: 600,
-                      color: "var(--color-text-secondary)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {p.topic}
-                  </div>
-                )}
+          {posts.length === 0 ? (
+            <EmptyState icon={PenLine} title="No posts yet" text="Generate your first post — it shows up here.">
+              <button type="button" className="btn btn-primary" style={{ marginTop: "8px" }} onClick={() => onGoTo("compose")}>
+                <Play size={14} /> Go to Compose
+              </button>
+            </EmptyState>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column" }}>
+              {posts.map((p, i) => (
                 <div
+                  key={p.id}
                   style={{
-                    fontSize: "12px",
-                    color: "var(--color-text-tertiary)",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "12px",
+                    padding: "12px 0",
+                    borderTop: i ? "1px solid var(--color-surface-200)" : "none",
                   }}
                 >
-                  {p.preview || "(no preview)"}
+                  <StatusBadge status={p.status} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontSize: "13px",
+                        fontWeight: 600,
+                        color: "var(--color-text-primary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {p.topic || "(untitled post)"}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "12px",
+                        color: "var(--color-text-tertiary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        marginTop: "2px",
+                      }}
+                    >
+                      {p.preview || "(no preview)"}
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "right", flexShrink: 0 }}>
+                    <div style={{ fontSize: "11.5px", color: "var(--color-text-secondary)" }}>{fmtTime(p.created_at)}</div>
+                    {p.mode && (
+                      <div style={{ fontSize: "11px", color: "var(--color-text-muted)" }}>
+                        via {POST_MODE_INFO[p.mode]?.label || p.mode}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-              {p.mode && (
-                <span style={{ fontSize: "11px", color: "var(--color-text-muted)", flexShrink: 0 }}>
-                  {p.mode}
-                </span>
-              )}
+              ))}
             </div>
-          ))
-        )}
+          )}
+        </Panel>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: "16px", minWidth: 0 }}>
+          <Panel
+            icon={SettingsIcon}
+            title="Setup"
+            actions={
+              <button type="button" className="btn btn-ghost" style={{ padding: "4px 10px" }} onClick={() => onGoTo("settings")}>
+                Edit
+              </button>
+            }
+          >
+            <SummaryRow
+              label="Auto-post"
+              tone={enabled ? "ok" : "off"}
+              value={enabled ? `Every day at ${fmtClock(postTime)}` : "Off"}
+            />
+            <SummaryRow label="Publishing" value={mode?.note || "—"} />
+            <SummaryRow
+              label="Source"
+              value={manual ? "Your post library" : `AI writer · ${capitalize(settings?.content_mode) || "—"} topics`}
+            />
+            {!manual && (
+              <SummaryRow
+                label="Writer"
+                value={settings?.writer ? `${capitalize(settings.writer.provider)} · ${settings.writer.model || "default"}` : "—"}
+              />
+            )}
+          </Panel>
+
+          <Panel
+            icon={Plug}
+            title="Connections"
+            actions={
+              <button type="button" className="btn btn-ghost" style={{ padding: "4px 10px" }} onClick={() => onGoTo("settings")}>
+                Manage
+              </button>
+            }
+          >
+            <SummaryRow
+              label="LinkedIn"
+              tone={li?.connected ? "ok" : "off"}
+              value={li?.connected ? li.org_name || li.member_name || "Connected" : "Not connected"}
+            />
+            <SummaryRow
+              label="Facebook"
+              tone={fb?.connected ? "ok" : "off"}
+              value={fb?.connected ? fb.page_name || "Connected" : "Not connected"}
+            />
+            <SummaryRow
+              label="Make.com"
+              tone={settings?.make_webhook_set ? "ok" : "off"}
+              value={settings?.make_webhook_set ? "Webhook set" : "Not set"}
+            />
+            <SummaryRow
+              label="Zapier"
+              tone={settings?.zapier_webhook_set ? "ok" : "off"}
+              value={settings?.zapier_webhook_set ? "Webhook set" : "Not set"}
+            />
+            <SummaryRow
+              label="Library"
+              tone={library?.remaining ? "ok" : manual ? "warn" : "off"}
+              value={library ? `${library.remaining} of ${library.total} posts unused` : "—"}
+            />
+          </Panel>
+        </div>
       </div>
 
       <ErrorStrip message={error} />
-    </>
+    </div>
   );
 }
 
 // --- COMPOSE tab ----------------------------------------------------------
 
-function ComposeTab() {
+// One generate action: icon, title and what it does, as a full-width tile.
+function ActionTile({ icon: Icon, title, text, primary, busy, disabled, onClick }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      style={{
+        display: "flex",
+        alignItems: "flex-start",
+        gap: "12px",
+        width: "100%",
+        padding: "12px 14px",
+        textAlign: "left",
+        borderRadius: "var(--radius-md)",
+        border: `1px solid ${primary ? "var(--color-brand-500)" : "var(--color-surface-300)"}`,
+        background: primary ? "rgba(109, 40, 217, 0.10)" : "var(--color-surface-200)",
+        cursor: disabled ? "not-allowed" : "pointer",
+        opacity: disabled && !busy ? 0.55 : 1,
+        fontFamily: "var(--font-sans)",
+        transition: "border-color 0.15s ease, background 0.15s ease",
+      }}
+    >
+      <div
+        style={{
+          width: 30,
+          height: 30,
+          borderRadius: "var(--radius-sm)",
+          display: "grid",
+          placeItems: "center",
+          flexShrink: 0,
+          background: primary ? "var(--color-brand-500)" : "var(--color-surface-300)",
+          color: primary ? "#fff" : "var(--color-text-secondary)",
+        }}
+      >
+        {busy ? <RefreshCw size={15} className="animate-spin" /> : <Icon size={15} />}
+      </div>
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>{title}</div>
+        <div style={{ fontSize: "12px", color: "var(--color-text-tertiary)", marginTop: "2px", lineHeight: 1.45 }}>{text}</div>
+      </div>
+    </button>
+  );
+}
+
+function ComposeTab({ onGoTo }) {
   const [loading, setLoading] = useState(false);
   const [mode, setMode] = useState(null); // "run" | "dry" | "preview"
   const [error, setError] = useState(null);
@@ -439,6 +643,11 @@ function ComposeTab() {
   const [samples, setSamples] = useState(null); // preview week list
   const [copied, setCopied] = useState(false);
   const [imgKey, setImgKey] = useState(0); // cache-bust the image after each run
+  const [settings, setSettings] = useState(null);
+
+  useEffect(() => {
+    getAutoPPSettings().then(setSettings).catch(() => {});
+  }, []);
 
   const runOne = async (dryRun) => {
     setLoading(true);
@@ -485,117 +694,36 @@ function ComposeTab() {
   };
 
   const busyLabel =
-    mode === "dry" ? "Generating (dry run)…" : mode === "preview" ? "Generating week…" : "Generating & publishing…";
+    mode === "dry" ? "Writing a post (dry run)…" : mode === "preview" ? "Writing a week of sample posts…" : "Writing & publishing a post…";
+  const modeInfo = POST_MODE_INFO[settings?.post_mode];
+  const manual = settings?.gen_mode === "manual";
 
-  return (
-    <>
-      <div
-        className="glass-card"
-        style={{ marginBottom: "16px", display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "center" }}
+  let main;
+  if (samples) {
+    main = (
+      <Panel
+        icon={CalendarRange}
+        title={`Week preview · ${samples.length} sample${samples.length === 1 ? "" : "s"}`}
+        style={{ flex: 1 }}
       >
-        <button type="button" className="btn btn-primary" onClick={() => runOne(false)} disabled={loading}>
-          <Play size={14} /> Run now
-        </button>
-        <button type="button" className="btn btn-secondary" onClick={() => runOne(true)} disabled={loading}>
-          <FlaskConical size={14} /> Dry run
-        </button>
-        <button type="button" className="btn btn-secondary" onClick={runPreview} disabled={loading}>
-          <CalendarRange size={14} /> Preview week
-        </button>
-        <span style={{ fontSize: "12px", color: "var(--color-text-muted)", marginLeft: "auto" }}>
-          {loading ? busyLabel : "Run now publishes via your post mode; Dry run publishes nothing."}
-        </span>
-      </div>
-
-      {result && (
-        <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-            <StatusBadge status={result.status} />
-            {result.topic && (
-              <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>
-                {result.topic}
-              </span>
-            )}
-            {result.engine && (
-              <span style={{ fontSize: "11px", color: "var(--color-text-muted)" }}>{result.engine}</span>
-            )}
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={copyBody}
-              disabled={!result.body}
-              style={{ marginLeft: "auto" }}
-            >
-              {copied ? (
-                <>
-                  <CheckCircle size={14} /> Copied
-                </>
-              ) : (
-                <>
-                  <Copy size={14} /> Copy
-                </>
-              )}
-            </button>
-          </div>
-
-          {result.detail && (
-            <div style={{ fontSize: "12px", color: "var(--color-text-secondary)" }}>{result.detail}</div>
-          )}
-
-          <div style={{ display: "flex", gap: "16px", flexWrap: "wrap" }}>
-            <pre
-              style={{
-                flex: "1 1 360px",
-                margin: 0,
-                padding: "14px 16px",
-                background: "var(--color-surface-100)",
-                border: "1px solid var(--color-surface-300)",
-                borderRadius: "var(--radius-md)",
-                fontFamily: "var(--font-sans)",
-                fontSize: "13px",
-                lineHeight: 1.55,
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                color: "var(--color-text-primary)",
-              }}
-            >
-              {result.body}
-            </pre>
-            {result.image_path && (
-              <div style={{ flex: "0 0 auto" }}>
-                <img
-                  src={`${API_BASE}/api/autopp/image?t=${imgKey}`}
-                  alt="Generated post"
-                  style={{
-                    width: 260,
-                    height: 260,
-                    objectFit: "cover",
-                    borderRadius: "var(--radius-md)",
-                    border: "1px solid var(--color-surface-300)",
-                  }}
-                  onError={(e) => {
-                    e.currentTarget.style.display = "none";
-                  }}
-                />
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {samples && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-          {samples.length === 0 ? (
-            <div
-              className="glass-card"
-              style={{ padding: "24px", textAlign: "center", color: "var(--color-text-muted)", fontSize: "13px" }}
-            >
-              No samples generated.
-            </div>
-          ) : (
-            samples.map((s, i) => (
-              <div key={i} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+        {samples.length === 0 ? (
+          <EmptyState icon={CalendarRange} title="No samples generated" text="Try again, or check the writer in Settings." />
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: "12px" }}>
+            {samples.map((s, i) => (
+              <div
+                key={i}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                  padding: "14px",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--color-surface-200)",
+                  border: "1px solid var(--color-surface-300)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                   <span
                     style={{
                       fontSize: "11px",
@@ -605,12 +733,22 @@ function ComposeTab() {
                       border: "1px solid var(--color-brand-700)",
                       padding: "2px 8px",
                       borderRadius: "999px",
+                      flexShrink: 0,
                     }}
                   >
                     DAY {i + 1}
                   </span>
                   {s.topic && (
-                    <span style={{ fontSize: "12px", fontWeight: 600, color: "var(--color-text-secondary)" }}>
+                    <span
+                      style={{
+                        fontSize: "12px",
+                        fontWeight: 600,
+                        color: "var(--color-text-secondary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
                       {s.topic}
                     </span>
                   )}
@@ -629,19 +767,159 @@ function ComposeTab() {
                   {s.body}
                 </pre>
               </div>
-            ))
+            ))}
+          </div>
+        )}
+      </Panel>
+    );
+  } else {
+    main = (
+      <Panel
+        icon={PenLine}
+        title="Post preview"
+        style={{ flex: 1 }}
+        actions={
+          result && (
+            <button type="button" className="btn btn-secondary" onClick={copyBody} disabled={!result.body}>
+              {copied ? (
+                <>
+                  <CheckCircle size={14} /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy size={14} /> Copy
+                </>
+              )}
+            </button>
+          )
+        }
+      >
+        {loading ? (
+          <EmptyState icon={RefreshCw} spin title={busyLabel} text="This usually takes under a minute." />
+        ) : result ? (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+              <StatusBadge status={result.status} />
+              {result.topic && (
+                <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>{result.topic}</span>
+              )}
+              {result.engine && (
+                <span style={{ fontSize: "11px", color: "var(--color-text-muted)", marginLeft: "auto" }}>{result.engine}</span>
+              )}
+            </div>
+            {result.detail && (
+              <div style={{ fontSize: "12px", color: "var(--color-text-secondary)" }}>{result.detail}</div>
+            )}
+            <div style={{ display: "flex", gap: "16px", flexWrap: "wrap", alignItems: "flex-start" }}>
+              <pre
+                style={{
+                  flex: "1 1 360px",
+                  margin: 0,
+                  padding: "14px 16px",
+                  background: "var(--color-surface-200)",
+                  border: "1px solid var(--color-surface-300)",
+                  borderRadius: "var(--radius-md)",
+                  fontFamily: "var(--font-sans)",
+                  fontSize: "13.5px",
+                  lineHeight: 1.6,
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  color: "var(--color-text-primary)",
+                }}
+              >
+                {result.body}
+              </pre>
+              {result.image_path && (
+                <img
+                  src={`${API_BASE}/api/autopp/image?t=${imgKey}`}
+                  alt="Generated post"
+                  style={{
+                    width: 280,
+                    height: 280,
+                    objectFit: "cover",
+                    borderRadius: "var(--radius-md)",
+                    border: "1px solid var(--color-surface-300)",
+                    flexShrink: 0,
+                  }}
+                  onError={(e) => {
+                    e.currentTarget.style.display = "none";
+                  }}
+                />
+              )}
+            </div>
+          </>
+        ) : (
+          <EmptyState
+            icon={PenLine}
+            title="No post yet"
+            text="Use Dry run to write a post you can review here, or Run now to write and publish one."
+          />
+        )}
+      </Panel>
+    );
+  }
+
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 330px", gap: "16px", alignItems: "stretch" }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: "16px", minWidth: 0 }}>
+        {main}
+        <ErrorStrip message={error} />
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: "16px", minWidth: 0 }}>
+        <Panel icon={Zap} title="Generate">
+          <ActionTile
+            icon={Play}
+            primary
+            title="Run now"
+            text={
+              settings?.post_mode === "draft"
+                ? "Write a post and save it as a draft to review (Post mode is Draft only)."
+                : `Write a post and publish it via ${modeInfo?.label || "your post mode"}.`
+            }
+            busy={loading && mode === "run"}
+            disabled={loading}
+            onClick={() => runOne(false)}
+          />
+          <ActionTile
+            icon={FlaskConical}
+            title="Dry run"
+            text="Write a post to review here. Nothing is published."
+            busy={loading && mode === "dry"}
+            disabled={loading}
+            onClick={() => runOne(true)}
+          />
+          <ActionTile
+            icon={CalendarRange}
+            title="Preview week"
+            text="Write 7 sample posts to check the mix of topics."
+            busy={loading && mode === "preview"}
+            disabled={loading}
+            onClick={runPreview}
+          />
+        </Panel>
+
+        <Panel
+          icon={SettingsIcon}
+          title="Current setup"
+          actions={
+            <button type="button" className="btn btn-ghost" style={{ padding: "4px 10px" }} onClick={() => onGoTo("settings")}>
+              Edit
+            </button>
+          }
+        >
+          <SummaryRow label="Publishing" value={modeInfo?.label || "—"} />
+          <SummaryRow label="Source" value={manual ? "Your post library" : "AI writer"} />
+          {!manual && <SummaryRow label="Topics" value={capitalize(settings?.content_mode) || "—"} />}
+          {!manual && (
+            <SummaryRow
+              label="Writer"
+              value={settings?.writer ? `${capitalize(settings.writer.provider)} · ${settings.writer.model || "default"}` : "—"}
+            />
           )}
-        </div>
-      )}
-
-      {loading && !result && !samples && (
-        <div style={{ padding: "40px", textAlign: "center", color: "var(--color-text-muted)", fontSize: "13px" }}>
-          {busyLabel}
-        </div>
-      )}
-
-      <ErrorStrip message={error} />
-    </>
+        </Panel>
+      </div>
+    </div>
   );
 }
 
@@ -649,31 +927,38 @@ function ComposeTab() {
 
 function Field({ label, hint, children }) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 }}>
       <label style={{ fontSize: "12px", fontWeight: 500, color: "var(--color-text-secondary)" }}>{label}</label>
       {children}
-      {hint && <span style={{ fontSize: "11px", color: "var(--color-text-muted)" }}>{hint}</span>}
+      {hint && <span style={{ fontSize: "11px", color: "var(--color-text-muted)", lineHeight: 1.45 }}>{hint}</span>}
     </div>
   );
 }
 
+const OPTION_LABELS = {
+  auto: "Auto (AI)",
+  manual: "Manual (library)",
+  draft: "Draft",
+  make: "Make",
+  zapier: "Zapier",
+  ayrshare: "Ayrshare",
+  official: "Official",
+  trending: "Trending",
+  pillars: "Pillars",
+  ollama: "Ollama",
+  claude: "Claude",
+  gemini: "Gemini",
+};
+
+// The app's shared pill switch, fed the plain option strings used here.
 function Segmented({ options, value, onChange }) {
   return (
-    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-      {options.map((opt) => {
-        const active = value === opt;
-        return (
-          <button
-            key={opt}
-            type="button"
-            className={active ? "btn btn-primary" : "btn btn-secondary"}
-            style={{ fontSize: "12px", padding: "6px 12px" }}
-            onClick={() => onChange(opt)}
-          >
-            {opt}
-          </button>
-        );
-      })}
+    <div style={{ display: "flex" }}>
+      <SegmentedControl
+        options={options.map((v) => ({ value: v, label: OPTION_LABELS[v] || v }))}
+        value={value}
+        onChange={onChange}
+      />
     </div>
   );
 }
@@ -823,7 +1108,7 @@ function WebhookConnectPanel({ provider }) {
   ];
 
   return (
-    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px", maxWidth: "640px", marginTop: "16px" }}>
+    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
       <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
         <Icon size={16} style={{ color: "var(--color-brand-500)" }} />
         <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>{meta.title}</span>
@@ -967,7 +1252,7 @@ function ConnectionPanel({ provider, title, placeholder }) {
   const badgeText = connected ? "Connected" : status?.has_key ? "Key set" : "No key";
 
   return (
-    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px", maxWidth: "640px", marginTop: "16px" }}>
+    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
       <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
         <KeyRound size={16} style={{ color: "var(--color-brand-500)" }} />
         <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>
@@ -1430,7 +1715,7 @@ function SocialConnectPanel({ provider }) {
   const guide = PORTAL_GUIDE[provider];
 
   return (
-    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "12px", maxWidth: "640px", marginTop: "16px" }}>
+    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
       {/* Header */}
       <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
         <Icon size={16} style={{ color: "var(--color-brand-500)" }} />
@@ -1776,7 +2061,7 @@ function LibraryPanel() {
   };
 
   return (
-    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px", maxWidth: "640px", marginTop: "16px" }}>
+    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
       <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
         <Library size={16} style={{ color: "var(--color-brand-500)" }} />
         <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>
@@ -1787,10 +2072,10 @@ function LibraryPanel() {
         </button>
       </div>
 
-      <div style={{ display: "flex", gap: "12px", flexWrap: "wrap" }}>
-        <StatCard label="Total" value={lib?.total ?? 0} />
-        <StatCard label="Posted" value={lib?.posted ?? 0} />
-        <StatCard label="Remaining" value={lib?.remaining ?? 0} accent="var(--color-accent-green)" />
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "12px" }}>
+        <StatTile icon={Library} color="var(--color-accent-blue)" value={lib?.total ?? 0} label="Posts in library" />
+        <StatTile icon={CheckCircle} color="var(--color-brand-500)" value={lib?.posted ?? 0} label="Already posted" />
+        <StatTile icon={PenLine} color="var(--color-accent-green)" value={lib?.remaining ?? 0} label="Still unused" />
       </div>
 
       <Field label="Upload posts (JSON)" hint='An array like the BoltFusion file: [{ "content": "...", "category": "...", "posted": "no" }]. Duplicates are skipped.'>
@@ -1810,7 +2095,31 @@ function LibraryPanel() {
   );
 }
 
+// Sections of the Settings tab, shown one at a time beside a menu (like the
+// app's Settings screen) instead of one 4000px column.
+const SETTINGS_SECTIONS = [
+  {
+    group: "Posting",
+    items: [
+      { id: "schedule", label: "Schedule", icon: Clock },
+      { id: "engine", label: "Content engine", icon: KeyRound },
+    ],
+  },
+  {
+    group: "Publish to",
+    items: [
+      { id: "social", label: "LinkedIn & Facebook", icon: Link2 },
+      { id: "webhooks", label: "Make & Zapier", icon: Webhook },
+    ],
+  },
+  {
+    group: "Content",
+    items: [{ id: "library", label: "Post library", icon: Library }],
+  },
+];
+
 function SettingsTab() {
+  const [section, setSection] = useState("schedule");
   const [s, setS] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -1861,11 +2170,7 @@ function SettingsTab() {
   };
 
   if (loading) {
-    return (
-      <div style={{ padding: "40px", textAlign: "center", color: "var(--color-text-muted)", fontSize: "13px" }}>
-        Loading settings…
-      </div>
-    );
+    return <EmptyState icon={RefreshCw} spin text="Loading settings…" />;
   }
 
   // Load failed (no settings) — show the error + a retry instead of hanging
@@ -1881,135 +2186,198 @@ function SettingsTab() {
     );
   }
 
-  return (
-    <>
-      <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: "18px", maxWidth: "640px" }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <Field label="Daily auto-post" hint="Fires once a day at the post time below.">
-            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+  // Schedule + Content engine edit the same settings record; both save it all.
+  const saveBar = (
+    <div
+      style={{
+        display: "flex",
+        gap: "8px",
+        alignItems: "center",
+        paddingTop: "14px",
+        marginTop: "4px",
+        borderTop: "1px solid var(--color-surface-300)",
+      }}
+    >
+      <button type="button" className="btn btn-primary" onClick={save} disabled={saving}>
+        {saving ? "Saving…" : "Save settings"}
+      </button>
+      <button type="button" className="btn btn-secondary" onClick={refresh} disabled={saving}>
+        <RefreshCw size={14} /> Reload
+      </button>
+      {saved && (
+        <span style={{ fontSize: "12px", color: "var(--color-accent-green)", display: "inline-flex", gap: "4px", alignItems: "center" }}>
+          <CheckCircle size={14} /> Saved
+        </span>
+      )}
+    </div>
+  );
+
+  const twoUp = {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fit, minmax(380px, 1fr))",
+    gap: "16px",
+    alignItems: "start",
+  };
+
+  let body;
+  if (section === "schedule") {
+    body = (
+      <Panel icon={Clock} title="Schedule & posting">
+        <div className="settings-grid" style={{ gap: "20px 24px" }}>
+          <Field label="Daily auto-post" hint="Fires once a day at the post time.">
+            <div style={{ display: "flex", alignItems: "center", gap: "10px", minHeight: 36 }}>
               <Toggle checked={!!s.enabled} onChange={(v) => patch({ enabled: v })} />
               <span style={{ fontSize: "13px", color: "var(--color-text-secondary)" }}>
                 {s.enabled ? "Enabled" : "Disabled"}
               </span>
             </div>
           </Field>
-        </div>
-
-        <Field label="Daily post time" hint="Local time. The scheduler posts at or after this each day.">
-          <input
-            type="time"
-            className="input"
-            value={s.post_time || "09:00"}
-            onChange={(e) => patch({ post_time: e.target.value })}
-            style={{ maxWidth: "160px" }}
-          />
-        </Field>
-
-        <Field
-          label="Generation source"
-          hint="auto writes a fresh post with the LLM + live research; manual serves a random un-posted post from your uploaded library."
-        >
-          <Segmented options={GEN_MODES} value={s.gen_mode} onChange={(v) => patch({ gen_mode: v })} />
-        </Field>
-
-        <Field
-          label="Post mode"
-          hint="draft writes a reviewable file; make and zapier publish via a webhook (set up below); official publishes to your connected LinkedIn/Facebook below."
-        >
-          <Segmented options={POST_MODES} value={s.post_mode} onChange={(v) => patch({ post_mode: v })} />
-        </Field>
-
-        {s.gen_mode !== "manual" && (
-          <>
-            <Field label="Content mode" hint="trending rides Hacker News topics; pillars uses the fixed list. (auto source only)">
+          <Field label="Daily post time" hint="Local time. The scheduler posts at or after this each day.">
+            <input
+              type="time"
+              className="input"
+              value={s.post_time || "09:00"}
+              onChange={(e) => patch({ post_time: e.target.value })}
+              style={{ maxWidth: "180px" }}
+            />
+          </Field>
+          <Field
+            label="Generation source"
+            hint="Auto writes a fresh post with the AI writer + live research; Manual serves an unused post from your library."
+          >
+            <Segmented options={GEN_MODES} value={s.gen_mode} onChange={(v) => patch({ gen_mode: v })} />
+          </Field>
+          {s.gen_mode !== "manual" && (
+            <Field label="Content mode" hint="Trending rides Hacker News topics; Pillars uses your fixed topic list.">
               <Segmented options={CONTENT_MODES} value={s.content_mode} onChange={(v) => patch({ content_mode: v })} />
             </Field>
-
-            <div style={{ borderTop: "1px solid var(--color-surface-300)", paddingTop: "16px" }}>
-              <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)", marginBottom: "12px" }}>
-                Content engine (autopp_writer task)
-              </div>
-              <div style={{ display: "flex", gap: "12px", flexWrap: "wrap" }}>
-                <Field label="Provider">
-                  <Segmented
-                    options={PROVIDERS}
-                    value={s.writer?.provider}
-                    onChange={(v) => patchWriter({ provider: v })}
-                  />
-                </Field>
-                {MODEL_OPTIONS[s.writer?.provider] ? (
-                  <Field label="Model" hint={`Pick a ${s.writer.provider === "gemini" ? "Gemini" : "Claude"} model — billed per token, tracked in AI Usage.`}>
-                    <select
-                      className="input"
-                      value={s.writer?.model || ""}
-                      onChange={(e) => patchWriter({ model: e.target.value })}
-                      style={{ minWidth: "260px" }}
-                    >
-                      {!MODEL_OPTIONS[s.writer.provider].some((m) => m.id === s.writer?.model) && s.writer?.model && (
-                        <option value={s.writer.model}>{s.writer.model} (custom)</option>
-                      )}
-                      {MODEL_OPTIONS[s.writer.provider].map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                ) : (
-                  <Field label="Model" hint="e.g. qwen2.5:7b — your local Ollama model.">
-                    <input
-                      className="input"
-                      value={s.writer?.model || ""}
-                      onChange={(e) => patchWriter({ model: e.target.value })}
-                      placeholder="qwen2.5:7b"
-                      style={{ minWidth: "240px" }}
-                    />
-                  </Field>
-                )}
-              </div>
-              <div style={{ fontSize: "11px", color: "var(--color-text-muted)", marginTop: "8px" }}>
-                Routed through the shared LLM client — spend is tracked in Settings → AI Usage and respects the monthly
-                budget.
-              </div>
-            </div>
-          </>
-        )}
-
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-          <button type="button" className="btn btn-primary" onClick={save} disabled={saving}>
-            {saving ? "Saving…" : "Save settings"}
-          </button>
-          <button type="button" className="btn btn-secondary" onClick={refresh} disabled={saving}>
-            <RefreshCw size={14} /> Reload
-          </button>
-          {saved && (
-            <span style={{ fontSize: "12px", color: "var(--color-accent-green)", display: "inline-flex", gap: "4px", alignItems: "center" }}>
-              <CheckCircle size={14} /> Saved
-            </span>
           )}
+          <div style={{ gridColumn: "span 2" }}>
+            <Field
+              label="Post mode"
+              hint="Draft saves a file to review; Make and Zapier publish through a webhook; Official publishes to your connected LinkedIn / Facebook."
+            >
+              <Segmented options={POST_MODES} value={s.post_mode} onChange={(v) => patch({ post_mode: v })} />
+            </Field>
+          </div>
         </div>
-      </div>
-
-      <div style={{ marginTop: "24px" }}>
-        <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>
-          Publish automatically via Make or Zapier
+        {saveBar}
+      </Panel>
+    );
+  } else if (section === "engine") {
+    body = (
+      <>
+        <Panel icon={KeyRound} title="Content writer">
+          {s.gen_mode === "manual" && (
+            <div style={{ fontSize: "12px", color: "var(--color-accent-amber)" }}>
+              Generation source is Manual, so the writer is only used once you switch back to Auto.
+            </div>
+          )}
+          <div className="settings-grid" style={{ gap: "20px 24px" }}>
+            <Field label="Provider" hint="Runs as the autopp_writer task in the shared LLM client.">
+              <Segmented
+                options={PROVIDERS}
+                value={s.writer?.provider}
+                onChange={(v) => patchWriter({ provider: v })}
+              />
+            </Field>
+            {MODEL_OPTIONS[s.writer?.provider] ? (
+              <Field label="Model" hint="Billed per token — spend shows in Settings → AI Usage and respects the monthly budget.">
+                <select
+                  className="select"
+                  value={s.writer?.model || ""}
+                  onChange={(e) => patchWriter({ model: e.target.value })}
+                >
+                  {!MODEL_OPTIONS[s.writer.provider].some((m) => m.id === s.writer?.model) && s.writer?.model && (
+                    <option value={s.writer.model}>{s.writer.model} (custom)</option>
+                  )}
+                  {MODEL_OPTIONS[s.writer.provider].map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            ) : (
+              <Field label="Model" hint="Your local Ollama model, e.g. qwen2.5:7b.">
+                <input
+                  className="input"
+                  value={s.writer?.model || ""}
+                  onChange={(e) => patchWriter({ model: e.target.value })}
+                  placeholder="qwen2.5:7b"
+                />
+              </Field>
+            )}
+          </div>
+          {saveBar}
+        </Panel>
+        <div style={twoUp}>
+          <ConnectionPanel provider="claude" title="Claude API" placeholder="sk-ant-..." />
+          <ConnectionPanel provider="gemini" title="Gemini API" placeholder="AIza..." />
         </div>
-        <p style={{ fontSize: "12px", color: "var(--color-text-secondary)", margin: "6px 0 0", lineHeight: 1.6, maxWidth: "640px" }}>
-          The easiest way to post to a LinkedIn <strong>Company Page</strong>: let Make or Zapier do it. They already
-          have LinkedIn approval, so you skip the whole developer-app review. Set one up below, then choose{" "}
-          <strong>make</strong> or <strong>zapier</strong> as your Post mode above.
+      </>
+    );
+  } else if (section === "social") {
+    body = (
+      <>
+        <p style={{ margin: 0, fontSize: "12.5px", color: "var(--color-text-secondary)", lineHeight: 1.6 }}>
+          Connect an account, then choose <strong>official</strong> as the Post mode in Schedule to publish
+          straight to it.
         </p>
-      </div>
-      <WebhookConnectPanel provider="make" />
-      <WebhookConnectPanel provider="zapier" />
-      <SocialConnectPanel provider="linkedin" />
-      <SocialConnectPanel provider="facebook" />
-      <ConnectionPanel provider="claude" title="Claude API" placeholder="sk-ant-..." />
-      <ConnectionPanel provider="gemini" title="Gemini API" placeholder="AIza..." />
-      <LibraryPanel />
+        <div style={twoUp}>
+          <SocialConnectPanel provider="linkedin" />
+          <SocialConnectPanel provider="facebook" />
+        </div>
+      </>
+    );
+  } else if (section === "webhooks") {
+    body = (
+      <>
+        <p style={{ margin: 0, fontSize: "12.5px", color: "var(--color-text-secondary)", lineHeight: 1.6 }}>
+          The easiest way to post to a LinkedIn <strong>Company Page</strong>: let Make or Zapier do it. They already
+          have LinkedIn approval, so you skip the developer-app review. Set one up, then choose{" "}
+          <strong>make</strong> or <strong>zapier</strong> as the Post mode in Schedule.
+        </p>
+        <div style={twoUp}>
+          <WebhookConnectPanel provider="make" />
+          <WebhookConnectPanel provider="zapier" />
+        </div>
+      </>
+    );
+  } else {
+    body = <LibraryPanel />;
+  }
 
-      <ErrorStrip message={error} />
-    </>
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "200px minmax(0, 1fr)", gap: "24px", alignItems: "start" }}>
+      <nav
+        aria-label="AutoPP settings sections"
+        style={{ position: "sticky", top: 0, display: "flex", flexDirection: "column", gap: "18px" }}
+      >
+        {SETTINGS_SECTIONS.map((group) => (
+          <div key={group.group}>
+            <div className="settings-nav-group">{group.group}</div>
+            {group.items.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                className={`settings-nav-item${section === id ? " is-active" : ""}`}
+                aria-current={section === id ? "true" : undefined}
+                onClick={() => setSection(id)}
+              >
+                <Icon size={14} />
+                {label}
+              </button>
+            ))}
+          </div>
+        ))}
+      </nav>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: "16px", minWidth: 0 }}>
+        {body}
+        <ErrorStrip message={error} />
+      </div>
+    </div>
   );
 }
 
@@ -2019,9 +2387,9 @@ export default function AutoPP() {
   const [tab, setTab] = useState("dashboard");
 
   const content = useMemo(() => {
-    if (tab === "compose") return <ComposeTab />;
+    if (tab === "compose") return <ComposeTab onGoTo={setTab} />;
     if (tab === "settings") return <SettingsTab />;
-    return <DashboardTab />;
+    return <DashboardTab onGoTo={setTab} />;
   }, [tab]);
 
   return (

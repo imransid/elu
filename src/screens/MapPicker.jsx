@@ -6,15 +6,17 @@
  *     appear live as you type, powered by Nominatim.
  *   - Pick a suggestion → the map re-centers on it (visual confirmation).
  *     Clicking the map is fully optional.
- *   - Business type defaults to "Design Agency" but the full dropdown
- *     remains available for other verticals.
+ *   - Business type defaults to "Design Agency"; the searchable dropdown
+ *     covers the other verticals and accepts a custom type.
+ *   - A "Running" tab (?tab=running) shows every pipeline still in
+ *     progress; starting a pipeline switches to it.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
-  ArrowRight,
+  Activity,
   Briefcase,
   Loader2,
   MapPin,
@@ -22,21 +24,52 @@ import {
   Search,
 } from 'lucide-react';
 import MapView from '../components/MapView.jsx';
+import BusinessTypePicker from '../components/BusinessTypePicker.jsx';
+import RunningPipelines from '../components/RunningPipelines.jsx';
 import { getPipelineRuns, startPipeline } from '../api/client.js';
-import { useRunningPipelines } from '../lib/useRunningPipelines.js';
+import { usePipelineRuns } from '../lib/useRunningPipelines.js';
 import { useConfirm } from '../components/ConfirmDialog.jsx';
 
 const sameText = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
 
+// Local verticals. `value` defaults to the lowercased label and is what the
+// backend stores on each lead and matches in workers/business_types.py
+// (search phrase + which Google categories count as this type). `keywords`
+// only feed the dropdown search, so "visa" finds Immigration Consultant.
 const BUSINESS_TYPES = [
-  'Design Agency',
-  'Dentist', 'Plumber', 'Restaurant', 'Electrician', 'Lawyer',
-  'Accountant', 'Real Estate Agent', 'Auto Repair', 'Gym',
-  'Hair Salon', 'Chiropractor', 'Veterinarian', 'Photographer',
-  'Landscaper', 'Roofing', 'HVAC', 'Cleaning Service', 'Pest Control',
-  'Insurance Agent', 'Financial Advisor', 'Marketing Agency',
-  'Web Design', 'Florist', 'Bakery', 'Coffee Shop', 'Spa',
-];
+  { label: 'Design Agency', keywords: ['graphic', 'branding', 'creative', 'ui ux'] },
+  { label: 'Dentist', keywords: ['dental', 'orthodontist', 'teeth'] },
+  { label: 'Hospital', keywords: ['medical', 'healthcare', 'health'] },
+  { label: 'Plumber', keywords: ['plumbing', 'drain'] },
+  { label: 'Restaurant', keywords: ['food', 'dining'] },
+  { label: 'Electrician', keywords: ['electrical', 'wiring'] },
+  { label: 'Lawyer', keywords: ['legal', 'attorney', 'law firm', 'solicitor'] },
+  { label: 'Immigration Consultant', keywords: ['visa', 'migration', 'citizenship', 'residency'] },
+  { label: 'Accountant', keywords: ['accounting', 'tax', 'bookkeeping', 'audit'] },
+  { label: 'Real Estate', keywords: ['property', 'realty', 'developer', 'builder', 'housing'] },
+  { label: 'Real Estate Agent', keywords: ['realtor', 'property', 'broker', 'lettings'] },
+  { label: 'Property Management', keywords: ['rental', 'lettings', 'facility', 'landlord', 'building'] },
+  { label: 'Tourism / Travel Agency', value: 'tourism', keywords: ['tour operator', 'holiday', 'trip', 'air ticket'] },
+  { label: 'Auto Repair', keywords: ['mechanic', 'car', 'garage'] },
+  { label: 'Gym', keywords: ['fitness', 'crossfit', 'yoga'] },
+  { label: 'Hair Salon', keywords: ['barber', 'hairdresser', 'beauty'] },
+  { label: 'Chiropractor', keywords: ['spine', 'physiotherapy'] },
+  { label: 'Veterinarian', keywords: ['vet', 'animal', 'pet'] },
+  { label: 'Photographer', keywords: ['photography', 'video'] },
+  { label: 'Landscaper', keywords: ['garden', 'lawn'] },
+  { label: 'Roofing', keywords: ['roofer'] },
+  { label: 'HVAC', keywords: ['heating', 'air conditioning', 'cooling'] },
+  { label: 'Cleaning Service', keywords: ['cleaner', 'janitorial', 'maid'] },
+  { label: 'Pest Control', keywords: ['exterminator', 'termite'] },
+  { label: 'Insurance Agent', keywords: ['insurance'] },
+  { label: 'Financial Advisor', keywords: ['wealth', 'investment', 'finance'] },
+  { label: 'Marketing Agency', keywords: ['advertising', 'seo', 'digital marketing'] },
+  { label: 'Web Design', keywords: ['website', 'developer'] },
+  { label: 'Florist', keywords: ['flowers'] },
+  { label: 'Bakery', keywords: ['cake', 'pastry'] },
+  { label: 'Coffee Shop', keywords: ['cafe'] },
+  { label: 'Spa', keywords: ['massage', 'wellness'] },
+].map((t) => ({ ...t, value: t.value || t.label.toLowerCase() }));
 
 const DEFAULT_BUSINESS_TYPE = 'design agency';
 
@@ -49,6 +82,7 @@ const DEFAULT_BUSINESS_TYPE = 'design agency';
 const SOFTWARE_TYPE = {
   label: 'Software / App-Dev Companies',
   value: 'software company',
+  keywords: ['app development', 'it', 'saas', 'developer', 'tech'],
 };
 
 // High-value B2B software niches. Like SOFTWARE_TYPE, the value is the
@@ -56,14 +90,30 @@ const SOFTWARE_TYPE = {
 // Overpass tag-filter key in workers/scraper.py, and it's saved verbatim on
 // each lead's business_type.
 const NICHES = [
-  { label: 'AI Agents / RAG', value: 'ai company' },
-  { label: 'Generative AI', value: 'generative ai company' },
-  { label: 'Robotics', value: 'robotics company' },
-  { label: 'Defense', value: 'defense company' },
-  { label: 'Fintech / Payments', value: 'fintech company' },
-  { label: 'Proptech / Real-Estate Marketplaces', value: 'proptech company' },
-  { label: 'Healthtech', value: 'healthtech company' },
+  { label: 'AI Agents / RAG', value: 'ai company', keywords: ['artificial intelligence', 'machine learning', 'llm'] },
+  { label: 'Generative AI', value: 'generative ai company', keywords: ['genai', 'llm'] },
+  { label: 'Robotics', value: 'robotics company', keywords: ['automation', 'drone'] },
+  { label: 'Defense', value: 'defense company', keywords: ['defence', 'aerospace', 'military'] },
+  { label: 'Fintech / Payments', value: 'fintech company', keywords: ['finance', 'banking', 'wallet'] },
+  { label: 'Proptech / Real-Estate Marketplaces', value: 'proptech company', keywords: ['property', 'marketplace'] },
+  { label: 'Healthtech', value: 'healthtech company', keywords: ['medtech', 'telehealth', 'medical'] },
 ];
+
+const TYPE_GROUPS = [
+  { label: 'Tech niches', options: [SOFTWARE_TYPE, ...NICHES] },
+  { label: 'Local businesses', options: BUSINESS_TYPES },
+];
+
+const TYPE_LABELS = new Map(
+  TYPE_GROUPS.flatMap((g) => g.options).map((o) => [o.value, o.label])
+);
+
+// Display name for a stored business_type ("tourism" → "Tourism / Travel
+// Agency"); custom types are just capitalized.
+function typeLabel(value) {
+  const v = (value || '').trim();
+  return TYPE_LABELS.get(v.toLowerCase()) || v.charAt(0).toUpperCase() + v.slice(1);
+}
 
 async function geocodeSearch(query, signal) {
   const url =
@@ -83,9 +133,17 @@ function labelFor(row) {
 }
 
 export default function MapPicker() {
-  const navigate = useNavigate();
   const confirm = useConfirm();
-  const running = useRunningPipelines(5000);
+  const [params, setParams] = useSearchParams();
+  const tab = params.get('tab') === 'running' ? 'running' : 'new';
+  const setTab = useCallback(
+    (next) => setParams(next === 'running' ? { tab: 'running' } : {}, { replace: true }),
+    [setParams]
+  );
+  // Poll faster while the progress is on screen.
+  const [runs, refreshRuns] = usePipelineRuns(tab === 'running' ? 3000 : 8000);
+  const runningCount = (runs || []).filter((r) => r.status === 'running').length;
+  const [highlightId, setHighlightId] = useState(null);
   const mapRef = useRef(null);
   const searchAbortRef = useRef(null);
   const debounceRef = useRef(null);
@@ -100,6 +158,21 @@ export default function MapPicker() {
   const [searchResults, setSearchResults] = useState([]);
   const [searching, setSearching] = useState(false);
   const [showDropdown, setShowDropdown] = useState(false);
+
+  // The just-started (or duplicate) run glows in the Running tab for a moment.
+  useEffect(() => {
+    if (highlightId == null) return undefined;
+    const t = setTimeout(() => setHighlightId(null), 6000);
+    return () => clearTimeout(t);
+  }, [highlightId]);
+
+  const showRun = useCallback(
+    (id) => {
+      setHighlightId(id);
+      setTab('running');
+    },
+    [setTab]
+  );
 
   const handleMapClick = useCallback((location) => {
     setSelectedLocation(location);
@@ -201,17 +274,21 @@ export default function MapPicker() {
         const openIt = await confirm({
           title: 'This search is already running',
           message:
-            `Pipeline #${duplicate.id} is already looking for ${businessType} in ` +
+            `Pipeline #${duplicate.id} is already looking for ${typeLabel(businessType)} in ` +
             `${locationStr.split(',')[0]}. Starting it again would repeat the work and split the leads between two lists.`,
-          confirmLabel: `Open Pipeline #${duplicate.id}`,
+          confirmLabel: 'Show its progress',
           cancelLabel: 'Stay here',
         });
-        if (openIt) navigate(`/pipeline/${duplicate.id}`);
+        if (openIt) showRun(duplicate.id);
         return;
       }
 
+      // Stay on this screen: the run's progress shows in the Running tab,
+      // and the form keeps its values so another search starts quickly.
       const result = await startPipeline(locationStr, businessType);
-      navigate(`/pipeline/${result.run_id}`);
+      await refreshRuns();
+      setIsStarting(false);
+      showRun(result.run_id);
     } catch (err) {
       setError(
         err.response?.data?.detail ||
@@ -252,40 +329,75 @@ export default function MapPicker() {
         </p>
       </div>
 
-      {/* Pipelines keep running in the background — show them so leaving
-          the live view never looks like the work stopped. */}
-      {running.length > 0 && (
-        <div
-          className="glass-card"
-          style={{
-            padding: '12px 16px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-            borderColor: 'rgba(6, 182, 212, 0.35)',
-            background: 'rgba(6, 182, 212, 0.07)',
-          }}
-        >
-          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-accent-cyan)', textTransform: 'uppercase', letterSpacing: 0.5 }}>
-            {running.length === 1 ? 'A pipeline is still running' : `${running.length} pipelines are still running`}
-          </div>
-          {running.map((r) => (
-            <div key={r.id} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <Loader2 size={15} className="animate-spin" color="var(--color-accent-cyan)" />
-              <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                <strong style={{ color: 'var(--color-text-primary)' }}>Pipeline #{r.id}</strong>
-                {' · '}{r.business_type} in {r.location.split(',')[0]}
-                {' · '}{r.leads_scraped} scraped · started {new Date(r.started_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-              </div>
-              <button className="btn btn-secondary" style={{ padding: '6px 12px' }} onClick={() => navigate(`/pipeline/${r.id}`)}>
-                View progress
-                <ArrowRight size={14} />
-              </button>
-            </div>
-          ))}
+      {/* Pipelines keep running in the background; their progress lives in
+          its own tab so it never crowds the search form. */}
+      <div role="tablist" aria-label="Pipeline views" style={{ display: 'flex', gap: 2, borderBottom: '1px solid var(--color-surface-300)', marginTop: -6 }}>
+        {[
+          { id: 'new', label: 'New search', icon: Search },
+          { id: 'running', label: 'Running', icon: Activity, count: runningCount },
+        ].map((t) => {
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setTab(t.id)}
+              style={{
+                padding: '8px 16px',
+                fontSize: 13,
+                fontWeight: active ? 600 : 400,
+                color: active ? 'var(--color-text-primary)' : 'var(--color-text-tertiary)',
+                background: 'none',
+                border: 'none',
+                borderBottom: active ? '2px solid var(--color-brand-500)' : '2px solid transparent',
+                cursor: 'pointer',
+                fontFamily: 'var(--font-sans)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <t.icon size={14} />
+              {t.label}
+              {t.count > 0 && (
+                <span
+                  className="animate-pulse-glow"
+                  style={{
+                    minWidth: 18,
+                    padding: '1px 6px',
+                    borderRadius: 99,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    textAlign: 'center',
+                    background: 'rgba(6, 182, 212, 0.15)',
+                    color: 'var(--color-accent-cyan)',
+                  }}
+                >
+                  {t.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {tab === 'running' && (
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+          <RunningPipelines
+            runs={runs}
+            typeLabel={typeLabel}
+            highlightId={highlightId}
+            onNewSearch={() => setTab('new')}
+            onChanged={refreshRuns}
+          />
         </div>
       )}
 
+      {/* Kept mounted while hidden so the typed location, picked type and
+          map survive a trip to the Running tab. */}
+      <div style={{ display: tab === 'new' ? 'flex' : 'none', flexDirection: 'column', gap: 20, flex: 1, minHeight: 0 }}>
       {/* Primary location search — now lives above the map, not on top of it. */}
       <div style={{ position: 'relative', zIndex: 600 }}>
         <div
@@ -478,27 +590,11 @@ export default function MapPicker() {
               <Briefcase size={14} />
               Business Type
             </div>
-            <select
-              className="select"
+            <BusinessTypePicker
+              groups={TYPE_GROUPS}
               value={businessType}
-              onChange={(e) => setBusinessType(e.target.value)}
-            >
-              <optgroup label="Tech niches">
-                <option value={SOFTWARE_TYPE.value}>{SOFTWARE_TYPE.label}</option>
-                {NICHES.map((n) => (
-                  <option key={n.value} value={n.value}>
-                    {n.label}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Local businesses">
-                {BUSINESS_TYPES.map((type) => (
-                  <option key={type} value={type.toLowerCase()}>
-                    {type}
-                  </option>
-                ))}
-              </optgroup>
-            </select>
+              onChange={setBusinessType}
+            />
           </div>
 
           {error && (
@@ -558,7 +654,12 @@ export default function MapPicker() {
                 automatically.
               </li>
               <li>
-                Change the business type if you're targeting something else.
+                Change the business type if you're targeting something else —
+                type in its box to search, or enter your own type.
+              </li>
+              <li>
+                Results that aren't really that type (a pharmacy in a hospital
+                search) are filtered out by their Google Maps category.
               </li>
               <li>
                 The map is optional — it's only there for visual confirmation.
@@ -573,9 +674,14 @@ export default function MapPicker() {
                 phone, WhatsApp or real website) are auto-removed after
                 scraping — you'll see the count in the live "Pruned" stat.
               </li>
+              <li>
+                Starting a pipeline opens the <strong>Running</strong> tab with
+                its progress; you can start more searches meanwhile.
+              </li>
             </ul>
           </div>
         </div>
+      </div>
       </div>
     </motion.div>
   );

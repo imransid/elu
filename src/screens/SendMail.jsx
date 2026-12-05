@@ -6,6 +6,9 @@
  * bulk (whole list or a selection, via BulkSendModal) or one lead at a time
  * (editable). The Templates tab manages message templates; the SMTP Settings
  * tab manages the sending accounts (shared with Mailer).
+ *
+ * A list's table and its CSV download use the shared lead columns (the
+ * Leads screen's Columns choice, src/lib/leadColumns.jsx).
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -40,6 +43,9 @@ import {
 import BulkSendModal from "../components/BulkSendModal.jsx";
 import { useConfirm } from "../components/ConfirmDialog.jsx";
 import MessageTemplatesTab from "../components/MessageTemplatesTab.jsx";
+import RichTextEditor from "../components/RichTextEditor.jsx";
+import { ColumnsMenu, useLeadColumns } from "../lib/leadColumns.jsx";
+import { bodyText, looksLikeHtml } from "../lib/emailHtml.js";
 import { AccountsManager } from "./Mailer.jsx";
 
 const TABS = [
@@ -236,6 +242,7 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
   const [query, setQuery] = useState("");
   const [showAll, setShowAll] = useState(false);
   const [checked, setChecked] = useState(() => new Set());
+  const columns = useLeadColumns();
 
   const confirm = useConfirm();
   const [bulk, setBulk] = useState(null); // { filter, title } while the modal is open
@@ -258,7 +265,9 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
     if (!runId) return;
     setLeadsLoading(true);
     try {
-      setLeads(await getSendMailListLeads(runId));
+      // The shared Status column reads email_status, as on the Leads screen.
+      const rows = await getSendMailListLeads(runId);
+      setLeads(rows.map((l) => ({ ...l, email_status: l.email_status ?? l.status })));
     } catch (err) {
       setLeads([]);
       setToast({ ok: false, text: errorText(err) });
@@ -324,7 +333,7 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
   const downloadCsv = async (l) => {
     setDownloadingId(l.id);
     try {
-      const { filename } = await exportLeadsCsv({ pipelineRunId: l.id });
+      const { filename } = await exportLeadsCsv({ pipelineRunId: l.id, columns: columns.ids });
       setToast({ ok: true, text: `Exported ${filename}` });
     } catch (err) {
       setToast({ ok: false, text: errorText(err) });
@@ -487,28 +496,22 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
                   <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
                   Show leads without email
                 </label>
+                <div style={{ marginLeft: "auto" }}>
+                  <ColumnsMenu columns={columns} />
+                </div>
               </div>
             </div>
 
-            <div style={{ flex: 1, overflowY: "auto" }}>
+            <div style={{ flex: 1, overflow: "auto" }}>
               {leadsLoading ? (
                 <CenterNote icon={<Loader2 size={16} className="animate-pulse-glow" />} text="Loading leads…" />
               ) : visibleLeads.length === 0 ? (
                 <CenterNote text={query ? "No leads match your search." : "No leads with an email address in this list."} />
               ) : (
-                <table className="data-table" style={{ tableLayout: "fixed" }}>
-                  <colgroup>
-                    <col style={{ width: 44 }} />
-                    <col style={{ width: "24%" }} />
-                    <col style={{ width: "22%" }} />
-                    <col style={{ width: 150 }} />
-                    <col />
-                    <col style={{ width: 110 }} />
-                    <col style={{ width: 96 }} />
-                  </colgroup>
+                <table className="data-table">
                   <thead>
                     <tr>
-                      <th>
+                      <th style={{ width: 44 }}>
                         <input
                           type="checkbox"
                           aria-label="Select all sendable leads"
@@ -517,12 +520,10 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
                           onChange={toggleAllVisible}
                         />
                       </th>
-                      <th>Business</th>
-                      <th>Email</th>
-                      <th>Phone</th>
-                      <th>Draft</th>
-                      <th>Status</th>
-                      <th />
+                      {columns.shown.map((c) => (
+                        <th key={c.id}>{c.label}</th>
+                      ))}
+                      <th className="cell-sticky-end" style={{ width: 96 }} />
                     </tr>
                   </thead>
                   <tbody>
@@ -530,6 +531,7 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
                       <LeadRow
                         key={lead.id}
                         lead={lead}
+                        columns={columns.shown}
                         checked={checked.has(lead.id)}
                         onToggle={() => toggleOne(lead.id)}
                         canSend={hasSender}
@@ -691,40 +693,20 @@ function StatChip({ label, value, tone }) {
   );
 }
 
-function LeadRow({ lead, checked, onToggle, canSend, onSend }) {
+function LeadRow({ lead, columns, checked, onToggle, canSend, onSend }) {
   const sendable = isBulkSendable(lead);
-  let badge;
-  if (lead.suppressed) badge = <span className="badge badge-failed">Unsubscribed</span>;
-  else if (lead.status) badge = <span className={`badge badge-${lead.status}`}>{lead.status}</span>;
-  else badge = <span style={{ fontSize: 12, color: "var(--color-text-muted)" }}>No draft</span>;
 
   return (
     <tr style={{ cursor: "default" }}>
       <td>
         <input type="checkbox" aria-label={`Select ${lead.business_name}`} checked={checked} disabled={!sendable} onChange={onToggle} />
       </td>
-      <td style={{ color: "var(--color-text-primary)", fontWeight: 500 }}>
-        <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={lead.business_name}>
-          {lead.business_name}
-        </div>
-      </td>
-      <td>
-        <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={lead.email || ""}>
-          {lead.email || <span style={{ color: "var(--color-text-muted)" }}>—</span>}
-        </div>
-      </td>
-      <td>
-        <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }} title={lead.phone || ""}>
-          {lead.phone || <span style={{ color: "var(--color-text-muted)" }}>—</span>}
-        </div>
-      </td>
-      <td>
-        <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={lead.draft_subject || ""}>
-          {lead.draft_subject || <span style={{ color: "var(--color-text-muted)" }}>—</span>}
-        </div>
-      </td>
-      <td>{badge}</td>
-      <td style={{ textAlign: "right" }}>
+      {columns.map((c) => (
+        <td key={c.id} style={{ paddingTop: 10, paddingBottom: 10 }}>
+          {c.render(lead)}
+        </td>
+      ))}
+      <td className="cell-sticky-end" style={{ textAlign: "right" }}>
         <button
           className="btn btn-ghost"
           style={{ padding: "5px 10px", fontSize: 12, ...(!canSend || !lead.valid_email || lead.suppressed ? { opacity: 0.4, cursor: "not-allowed" } : null) }}
@@ -841,7 +823,7 @@ function SingleSendDialog({ lead, accounts, defaultAccountId, onClose, onSent })
     }
   };
 
-  const canSubmit = !loading && !sending && subject.trim() && body.trim();
+  const canSubmit = !loading && !sending && subject.trim() && bodyText(body).trim();
   const fieldLabel = { fontSize: 11, fontWeight: 600, letterSpacing: 0.5, textTransform: "uppercase", color: "var(--color-text-tertiary)", marginBottom: 6 };
 
   return (
@@ -921,15 +903,21 @@ function SingleSendDialog({ lead, accounts, defaultAccountId, onClose, onSent })
           </div>
           <div>
             <div style={fieldLabel}>Message</div>
-            <textarea
-              className="input"
-              value={body}
-              onChange={(e) => setBody(e.target.value)}
-              disabled={loading}
-              rows={14}
-              placeholder={loading ? "Loading draft…" : "Write your message…"}
-              style={{ resize: "vertical", lineHeight: 1.55 }}
-            />
+            {/* Rich templates keep their formatting (and send it); plain AI
+                drafts stay plain text. */}
+            {looksLikeHtml(body) ? (
+              <RichTextEditor value={body} onChange={setBody} disabled={loading} minHeight={260} />
+            ) : (
+              <textarea
+                className="input"
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                disabled={loading}
+                rows={14}
+                placeholder={loading ? "Loading draft…" : "Write your message…"}
+                style={{ resize: "vertical", lineHeight: 1.55 }}
+              />
+            )}
           </div>
           {error && (
             <div style={{ fontSize: 12.5, color: "var(--color-accent-red)", display: "flex", alignItems: "center", gap: 6 }}>

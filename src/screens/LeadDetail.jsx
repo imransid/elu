@@ -34,6 +34,7 @@ import {
   refreshLeadStrategy,
   sendEmailReply,
 } from "../api/client.js";
+import EmailBody from "../components/EmailBody.jsx";
 
 export default function LeadDetail() {
   const { id } = useParams();
@@ -669,16 +670,9 @@ export default function LeadDetail() {
                       {email.status}
                     </span>
                   </div>
-                  <div
-                    style={{
-                      fontSize: "13px",
-                      color: "var(--color-text-secondary)",
-                      lineHeight: "1.6",
-                      whiteSpace: "pre-wrap",
-                    }}
-                  >
-                    {email.body}
-                  </div>
+                  {/* Rich-template emails show as sent; plain drafts as text. */}
+                  <EmailBody body={email.body} />
+
                   {email.sent_at && (
                     <div
                       style={{

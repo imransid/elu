@@ -1,8 +1,9 @@
 """
 EluInstnt — Status-aware bulk sender
 ======================================
-Sends every draft email whose lead matches the user's filter
-(status / search / country / business_type), with strict
+Sends every draft email whose lead matches the user's filter (the
+Leads screen's search / status / type / signal / quality, via
+workers/lead_filters.py), with strict
 pre-flight email validation, throttling, and live progress
 tracked in a process-local registry.
 
@@ -34,6 +35,7 @@ from typing import Any, Optional
 import config
 from db.connection import execute, fetch_all, fetch_one
 from workers import email_accounts, message_templates, send_quota, sender, sequences
+from workers.lead_filters import lead_filter_clause
 
 # From display-name falls back to the operator's real signature name so the
 # "From" always matches the body sign-off (never a hardcoded "Alex").
@@ -65,72 +67,23 @@ def is_valid_email(addr: Optional[str]) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Audience filter SQL (mirrors the GET /api/leads filters exactly)
+# Audience filter SQL (the same clause GET /api/leads uses)
 # --------------------------------------------------------------------------- #
-# Both the preview and the send loop need the same filter, so it lives
-# here once. We always join through `emails` because the user wants to
-# bulk-send, and that operation is email-row-level not lead-row-level.
+# The preview and the send loop must target exactly the Leads list on
+# screen, so the WHERE clause comes from workers/lead_filters.py — shared
+# with the list endpoint, including the type / signal / quality filters.
 
-def _filter_clause(
-    *,
-    status: Optional[str],
-    country: Optional[str],
-    business_type: Optional[str],
-    search: Optional[str],
-    pipeline_run_id: Optional[int] = None,
-    lead_ids: Optional[list[int]] = None,
-) -> tuple[str, list[Any]]:
-    """Build a parametrised WHERE clause for a query that already aliases
-    the `leads` table as `l` and the most-recent email row as `e`.
-    Returns (sql_fragment, params).
-
-    ``pipeline_run_id`` scopes to one saved search list and ``lead_ids`` to
-    an explicit selection (both used by the Send Mail screen)."""
-    parts: list[str] = []
-    params: list[Any] = []
-
-    if pipeline_run_id:
-        params.append(int(pipeline_run_id))
-        parts.append(f"l.pipeline_run_id = ${len(params)}")
-    if lead_ids:
-        params.append([int(i) for i in lead_ids])
-        parts.append(f"l.id = ANY(${len(params)}::int[])")
-    if country:
-        params.append(country)
-        parts.append(f"l.country = ${len(params)}")
-    if business_type:
-        params.append(business_type)
-        parts.append(f"l.business_type = ${len(params)}")
-    if search:
-        params.append(f"%{search}%")
-        i = len(params)
-        # Same fields as the dashboard search, so Send Mail targets what's on screen.
-        parts.append(
-            f"(l.business_name ILIKE ${i} OR l.email ILIKE ${i} "
-            f"OR l.name ILIKE ${i} OR l.phone ILIKE ${i})"
-        )
-    if status:
-        # Match the dashboard's semantics: filter by latest email's status.
-        params.append(status)
-        parts.append(f"e.status = ${len(params)}::email_status")
-
-    return (" AND ".join(parts), params)
+def _filter_clause(filter_: dict, *, latest_alias: str = "e") -> tuple[str, list[Any]]:
+    """(sql_fragment, params) for a query aliasing `leads` as `l` and the
+    lead's most-recent email row as ``latest_alias``."""
+    return lead_filter_clause(**(filter_ or {}), latest_alias=latest_alias)
 
 
 # --------------------------------------------------------------------------- #
 # Audience preview — what the modal shows BEFORE you press Send
 # --------------------------------------------------------------------------- #
 
-async def build_audience_preview(
-    *,
-    status: Optional[str] = None,
-    country: Optional[str] = None,
-    business_type: Optional[str] = None,
-    search: Optional[str] = None,
-    pipeline_run_id: Optional[int] = None,
-    lead_ids: Optional[list[int]] = None,
-    template_id: Optional[int] = None,
-) -> dict:
+async def build_audience_preview(*, template_id: Optional[int] = None, **filters: Any) -> dict:
     """Counts what would happen if we ran the bulk send now.
 
     With ``template_id`` the message is a saved template rather than each
@@ -145,11 +98,7 @@ async def build_audience_preview(
       drafts_ready  — number of *email rows* (≥ ready when a lead has multiple)
                       this is the exact figure that the send loop will iterate
     """
-    where, params = _filter_clause(
-        status=status, country=country,
-        business_type=business_type, search=search,
-        pipeline_run_id=pipeline_run_id, lead_ids=lead_ids,
-    )
+    where, params = _filter_clause(filters)
     where_sql = f"WHERE {where}" if where else ""
 
     # Pull every lead in scope plus their (latest) email status. Cheap
@@ -334,15 +283,11 @@ async def _drafts_for_filter(filter_: dict) -> list[dict]:
     sendable rows. Other statuses (sent/opened/replied/bounced) describe
     *past* sends and must not be re-sent here (that would create
     duplicate sends to the same recipient).
+
+    Here `e` is the draft row being sent, so the status filter is checked
+    against the lead's latest email (`latest`), as in the preview.
     """
-    where, params = _filter_clause(
-        status=filter_.get("status"),
-        country=filter_.get("country"),
-        business_type=filter_.get("business_type"),
-        search=filter_.get("search"),
-        pipeline_run_id=filter_.get("pipeline_run_id"),
-        lead_ids=filter_.get("lead_ids"),
-    )
+    where, params = _filter_clause(filter_, latest_alias="latest")
     where_sql = f"AND {where}" if where else ""
 
     return await fetch_all(
@@ -372,14 +317,7 @@ async def _template_items_for_filter(filter_: dict, template: dict) -> list[dict
     emailed yet. ``email_id`` is the lead's pending draft (if any) — sending
     consumes it, so the lead can't later get its AI draft as a second cold
     email. Same row shape as ``_drafts_for_filter``."""
-    where, params = _filter_clause(
-        status=filter_.get("status"),
-        country=filter_.get("country"),
-        business_type=filter_.get("business_type"),
-        search=filter_.get("search"),
-        pipeline_run_id=filter_.get("pipeline_run_id"),
-        lead_ids=filter_.get("lead_ids"),
-    )
+    where, params = _filter_clause(filter_)
     where_sql = f"AND {where}" if where else ""
 
     rows = await fetch_all(

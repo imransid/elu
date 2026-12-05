@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -83,6 +84,36 @@ EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("created_at",               "Created At"),
 )
 
+# Lead-table column ids (src/lib/leadColumns.jsx — the Leads screen's Columns
+# menu) → (field, header) pairs, so a download carries exactly the columns
+# shown on screen. "_"-fields are derived in _cell(); the rest are leads
+# columns, or the latest email's subject. Headers map back on import via
+# _HEADER_ALIASES where the field is importable.
+UI_EXPORT_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "business":   (("business_name", "Business"),),
+    "email":      (("email", "Email"),),
+    "phone":      (("phone", "Phone"),),
+    "website":    (("website", "Website"),),
+    "signal":     (("_signal", "Signal"),),
+    "realness":   (("_realness", "Realness"),),
+    "status":     (("_status", "Status"),),
+    "subject":    (("email_subject", "Email Subject"),),
+    "contact":    (("name", "Contact Person"),),
+    "whatsapp":   (("whatsapp", "WhatsApp"),),
+    "compliment": (("compliment", "Compliment"),),
+    "location":   (("city", "City"), ("country", "Country")),
+    "type":       (("business_type", "Type"),),
+    "date":       (("created_at", "Added"),),
+}
+
+
+def resolve_export_columns(ids: Optional[Iterable[str]]) -> tuple[tuple[str, str], ...]:
+    """(field, header) pairs for these lead-table column ids, in the order
+    given. No ids (or none known) → the full EXPORT_COLUMNS round-trip set."""
+    picked = [pair for i in (ids or ()) for pair in UI_EXPORT_COLUMNS.get(i, ())]
+    return tuple(picked) or EXPORT_COLUMNS
+
+
 # Headers the importer will accept as aliases for each db column. Lower-
 # cased and spaces removed for matching. Lets users export, hand-edit a
 # header to be more readable, and re-import without breaking.
@@ -91,7 +122,9 @@ _HEADER_ALIASES: dict[str, str] = {
     "id":                "id",
     "leadid":            "id",
     "businessname":      "business_name",
+    "business":          "business_name",
     "name":              "business_name",
+    "contactperson":     "name",
     "company":           "business_name",
     "businesstype":      "business_type",
     "type":              "business_type",
@@ -133,6 +166,7 @@ _HEADER_ALIASES: dict[str, str] = {
     "verificationstatus":"email_verification_status",
     "createdat":         "created_at",
     "created":           "created_at",
+    "added":             "created_at",
 }
 
 
@@ -141,7 +175,7 @@ _HEADER_ALIASES: dict[str, str] = {
 # perspective. Keeps a careless edit to "pipeline_run_id" from breaking
 # the relationship graph.
 _IMPORTABLE_COLUMNS: frozenset[str] = frozenset({
-    "business_name", "business_type", "website", "email",
+    "business_name", "name", "business_type", "website", "email",
     "phone", "whatsapp", "linkedin_url",
     "job_title", "company_linkedin", "facebook_url", "twitter_url",
     "address", "city", "country", "entity_type", "source",
@@ -264,10 +298,9 @@ async def _export_rows(
     pipeline_run_id: Optional[int],
     status_filter: Optional[str],
 ) -> list[dict]:
-    """Leads selected for export, projected to EXPORT_COLUMNS (shared by the
-    .xlsx and .csv exports so both always carry the same columns)."""
-    select_cols = ", ".join(f"l.{c}" for c, _ in EXPORT_COLUMNS)
-
+    """Leads selected for export (shared by the .xlsx and .csv exports), with
+    the latest email's status and subject for the Status / Email Subject
+    columns."""
     where = []
     args: list[Any] = []
     if pipeline_run_id is not None:
@@ -282,7 +315,12 @@ async def _export_rows(
             f"AND e.status = ${len(args)}::email_status)"
         )
 
-    sql = f"SELECT {select_cols} FROM leads l"
+    sql = (
+        "SELECT l.*, le.status::text AS email_status, le.subject AS email_subject "
+        "FROM leads l "
+        "LEFT JOIN LATERAL (SELECT status, subject FROM emails "
+        "WHERE lead_id = l.id ORDER BY created_at DESC LIMIT 1) le ON true"
+    )
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY l.id ASC"
@@ -292,29 +330,72 @@ async def _export_rows(
     return rows
 
 
+_SIGNAL_LABELS = {"hiring": "Hiring", "funding": "News", "tech": "Tech"}
+
+
+def _as_dict(value: Any) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def _cell(row: dict, field: str) -> Any:
+    """One export cell. "_"-fields render like the lead table's badges."""
+    if field == "_signal":
+        score = row.get("signal_score") or 0
+        top = _as_dict(row.get("signals")).get("top")
+        if not score or not isinstance(top, dict):
+            return None
+        label = _SIGNAL_LABELS.get(top.get("type"), "Tech")
+        text = str(top.get("text") or "").strip()
+        return f"{label} ({score}/100)" + (f": {text}" if text else "")
+    if field == "_realness":
+        score = row.get("realness_score")
+        if score is None:
+            return None
+        band = _as_dict(row.get("realness_factors")).get("band") or (
+            "strong" if score >= 70 else "likely" if score >= 45
+            else "weak" if score >= 25 else "suspect"
+        )
+        return f"{score} · {band}"
+    if field == "_status":
+        return str(row.get("email_status") or "new").capitalize()
+    value = row.get(field)
+    if isinstance(value, (dict, list)):
+        value = str(value)
+    return value
+
+
 async def export_leads_to_csv(
     *,
     pipeline_run_id: Optional[int] = None,
     status_filter: Optional[str] = None,
+    columns: Optional[Iterable[str]] = None,
 ) -> bytes:
     """Build a .csv of all leads (or a filtered subset) and return its bytes.
 
-    Same columns as the .xlsx export, so it re-imports cleanly. Encoded as
-    UTF-8 with a BOM — without it Excel mis-reads non-Latin text (e.g.
-    Bengali business names) as mojibake.
+    ``columns`` = lead-table column ids (the on-screen Columns choice); None
+    gives the full EXPORT_COLUMNS set. Encoded as UTF-8 with a BOM — without
+    it Excel mis-reads non-Latin text (e.g. Bengali business names) as
+    mojibake.
     """
+    cols = resolve_export_columns(columns)
     rows = await _export_rows(pipeline_run_id, status_filter)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow([h for _, h in EXPORT_COLUMNS])
+    writer.writerow([h for _, h in cols])
     for r in rows:
         out_row = []
-        for col_name, _ in EXPORT_COLUMNS:
-            v = r.get(col_name)
+        for field, _ in cols:
+            v = _cell(r, field)
             if isinstance(v, datetime):
                 v = v.isoformat(sep=" ", timespec="seconds")
-            elif isinstance(v, (dict, list)):
-                v = str(v)
             out_row.append("" if v is None else v)
         writer.writerow(out_row)
     return buf.getvalue().encode("utf-8-sig")
@@ -324,12 +405,15 @@ async def export_leads_to_xlsx(
     *,
     pipeline_run_id: Optional[int] = None,
     status_filter: Optional[str] = None,
+    columns: Optional[Iterable[str]] = None,
 ) -> bytes:
     """Build an .xlsx of all leads (or a filtered subset) and return its bytes.
 
     Args:
         pipeline_run_id: Limit to leads from one pipeline run. None = all.
         status_filter: Limit to leads whose latest email has this status.
+        columns: Lead-table column ids (the on-screen Columns choice);
+            None = the full EXPORT_COLUMNS set.
 
     The return value is raw bytes so the API endpoint can stream it as a
     download without writing a temp file.
@@ -345,7 +429,7 @@ async def export_leads_to_xlsx(
             "Run: pip install openpyxl"
         ) from e
 
-    db_cols = [c for c, _ in EXPORT_COLUMNS]
+    cols = resolve_export_columns(columns)
     rows = await _export_rows(pipeline_run_id, status_filter)
 
     wb = Workbook()
@@ -353,7 +437,7 @@ async def export_leads_to_xlsx(
     ws.title = "Leads"
 
     # Header row.
-    headers = [h for _, h in EXPORT_COLUMNS]
+    headers = [h for _, h in cols]
     ws.append(headers)
     header_font = Font(bold=True, color="FFFFFF", name="Arial", size=11)
     header_fill = PatternFill("solid", start_color="1F2937")  # slate-800
@@ -364,23 +448,18 @@ async def export_leads_to_xlsx(
         cell.alignment = Alignment(horizontal="left", vertical="center")
 
     # Data rows. asyncpg returns datetime objects; openpyxl handles those
-    # natively, but we coerce dicts/lists to strings just in case some
-    # JSONB column slipped into the projection.
+    # natively.
     for r in rows:
-        out_row: list[Any] = []
-        for col_name in db_cols:
-            v = r.get(col_name)
-            if isinstance(v, (dict, list)):
-                v = str(v)
-            out_row.append(v)
-        ws.append(out_row)
+        ws.append([_cell(r, field) for field, _ in cols])
 
     # Column widths — generous for URL/email columns, tight for IDs.
     width_overrides = {
-        "ID": 8, "Business Name": 28, "Business Type": 18,
-        "Website": 36, "Email": 32, "Phone": 16, "WhatsApp": 16,
+        "ID": 8, "Business Name": 28, "Business": 28, "Business Type": 18,
+        "Type": 18, "Website": 36, "Email": 32, "Phone": 16, "WhatsApp": 16,
         "LinkedIn URL": 36, "Address": 36, "City": 16, "Country": 14,
         "Source": 14, "Compliment": 50, "Email Status": 14, "Created At": 22,
+        "Added": 20, "Contact Person": 22, "Signal": 44, "Realness": 14,
+        "Status": 12, "Email Subject": 44,
     }
     for col_idx, header in enumerate(headers, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = (

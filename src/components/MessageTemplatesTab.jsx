@@ -4,9 +4,14 @@
  * Create / edit / delete reusable outreach emails. Subject and body take
  * {placeholders} that the backend fills per lead at send time; the preview
  * pane shows the filled result for one of the user's real leads.
+ *
+ * The body is written in a rich editor (bold, headings, lists, links, text
+ * colour) and stored as HTML; sends carry that exact formatting
+ * (backend/workers/email_html.py). Older plain-text templates open as
+ * paragraphs and become rich once saved.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FileText, Loader2, Plus, Save, Sparkles, Trash2 } from "lucide-react";
 import {
   createMessageTemplate,
@@ -16,23 +21,27 @@ import {
   updateMessageTemplate,
 } from "../api/client.js";
 import { useConfirm } from "./ConfirmDialog.jsx";
+import EmailBody from "./EmailBody.jsx";
+import RichTextEditor from "./RichTextEditor.jsx";
+import { bodyText, toEditorHtml } from "../lib/emailHtml.js";
 
 const EMPTY = { name: "", subject: "", body: "" };
 
 const EXAMPLE = {
   name: "Website intro",
   subject: "Quick idea for {business_name}",
-  body: `Hi {name},
-
-I came across {business_name} while looking at {business_type} businesses in {city}, and had a couple of ideas that could bring you more customers online.
-
-We help businesses like yours with fast, modern websites and simple SEO fixes. Would you be open to a quick 10-minute call this week?
-
-Best regards,
-{sender_name}
-{company_name}
-{company_website}`,
+  body:
+    "<p>Hi {name},</p>" +
+    "<p>I came across <b>{business_name}</b> while looking at {business_type} businesses in {city}, " +
+    "and had a couple of ideas that could bring you more customers online.</p>" +
+    "<p>We help businesses like yours with:</p>" +
+    "<ul><li>fast, modern websites</li><li>simple SEO fixes that bring in local customers</li></ul>" +
+    '<p>Would you be open to a quick <b>10-minute call</b> this week?</p>' +
+    '<p>Best regards,<br>{sender_name}<br>{company_name}<br><a href="{company_website}">{company_website}</a></p>',
 };
+
+// A template as the editor holds it (plain-text bodies become paragraphs).
+const toForm = (t) => ({ name: t.name, subject: t.subject, body: toEditorHtml(t.body) });
 
 const errorText = (err) => err?.response?.data?.detail || err?.message || "Something went wrong.";
 
@@ -58,13 +67,15 @@ export default function MessageTemplatesTab() {
 
   // Placeholder chips insert into whichever field was focused last.
   const subjectRef = useRef(null);
-  const bodyRef = useRef(null);
+  const editorRef = useRef(null);
   const lastFieldRef = useRef("body");
 
   const saved = typeof editing === "number" ? templates?.find((t) => t.id === editing) : null;
+  const savedForm = useMemo(() => (saved ? toForm(saved) : null), [saved]);
   const dirty = editing === "new"
-    ? Boolean(form.name || form.subject || form.body)
-    : Boolean(saved) && (form.name !== saved.name || form.subject !== saved.subject || form.body !== saved.body);
+    ? Boolean(form.name || form.subject || bodyText(form.body).trim())
+    : Boolean(savedForm) &&
+      (form.name !== savedForm.name || form.subject !== savedForm.subject || form.body !== savedForm.body);
 
   const load = useCallback(async (selectId) => {
     try {
@@ -75,7 +86,7 @@ export default function MessageTemplatesTab() {
       const pick = list.find((t) => t.id === selectId) || list[0];
       if (pick) {
         setEditing(pick.id);
-        setForm({ name: pick.name, subject: pick.subject, body: pick.body });
+        setForm(toForm(pick));
       } else {
         setEditing(null);
       }
@@ -121,7 +132,7 @@ export default function MessageTemplatesTab() {
     if (!(await confirmDiscard())) return;
     setError("");
     setEditing(template.id);
-    setForm({ name: template.name, subject: template.subject, body: template.body });
+    setForm(toForm(template));
   };
 
   const startNew = async (initial = EMPTY) => {
@@ -132,13 +143,16 @@ export default function MessageTemplatesTab() {
   };
 
   const insertPlaceholder = (key) => {
-    const field = lastFieldRef.current;
-    const el = field === "subject" ? subjectRef.current : bodyRef.current;
     const token = `{${key}}`;
-    const value = form[field];
+    if (lastFieldRef.current === "body") {
+      editorRef.current?.insertText(token); // at the editor's caret
+      return;
+    }
+    const el = subjectRef.current;
+    const value = form.subject;
     const start = el?.selectionStart ?? value.length;
     const end = el?.selectionEnd ?? value.length;
-    setForm((f) => ({ ...f, [field]: value.slice(0, start) + token + value.slice(end) }));
+    setForm((f) => ({ ...f, subject: value.slice(0, start) + token + value.slice(end) }));
     requestAnimationFrame(() => {
       el?.focus();
       el?.setSelectionRange(start + token.length, start + token.length);
@@ -186,7 +200,8 @@ export default function MessageTemplatesTab() {
     );
   }
 
-  const canSave = !saving && dirty && form.name.trim() && form.subject.trim() && form.body.trim();
+  const canSave = !saving && dirty && form.name.trim() && form.subject.trim() && bodyText(form.body).trim();
+  const setBody = (body) => setForm((f) => ({ ...f, body }));
 
   return (
     <div style={{ height: "100%", display: "flex", gap: 16 }}>
@@ -251,7 +266,7 @@ export default function MessageTemplatesTab() {
           </div>
         </div>
       ) : (
-        <div style={{ flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 16, overflowY: "auto", alignItems: "start" }}>
+        <div style={{ flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "minmax(0, 1.25fr) minmax(0, 1fr)", gap: 16, overflowY: "auto", alignItems: "start" }}>
           <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div>
               <div style={fieldLabel}>Template name</div>
@@ -275,15 +290,13 @@ export default function MessageTemplatesTab() {
             </div>
             <div>
               <div style={fieldLabel}>Message</div>
-              <textarea
-                ref={bodyRef}
-                className="input"
-                rows={14}
+              <RichTextEditor
+                ref={editorRef}
                 value={form.body}
+                onChange={setBody}
                 onFocus={() => (lastFieldRef.current = "body")}
-                onChange={(e) => setForm((f) => ({ ...f, body: e.target.value }))}
                 placeholder="Hi {name}, …"
-                style={{ resize: "vertical", lineHeight: 1.55 }}
+                minHeight={300}
               />
             </div>
             <div>
@@ -345,8 +358,9 @@ export default function MessageTemplatesTab() {
                 <div style={{ fontSize: 13, fontWeight: 600, color: "var(--color-text-primary)", paddingBottom: 10, borderBottom: "1px solid var(--color-surface-300)" }}>
                   {preview.subject || <span style={{ color: "var(--color-text-muted)" }}>(no subject)</span>}
                 </div>
-                <div style={{ fontSize: 13, lineHeight: 1.6, color: "var(--color-text-secondary)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-                  {preview.body}
+                <EmailBody body={preview.body} paper />
+                <div style={{ fontSize: 11.5, color: "var(--color-text-muted)" }}>
+                  Recipients get this exact formatting; email apps that only show plain text get a clean text version.
                 </div>
               </>
             ) : (

@@ -68,6 +68,26 @@ BUSINESS_TYPE_FILTERS: dict[str, list[str]] = {
     "lawyer":               ['["office"="lawyer"]'],
     "accountant":           ['["office"="accountant"]'],
     "real estate agent":    ['["office"="estate_agent"]'],
+    # Developers and real-estate companies rarely carry a specific tag, so
+    # offices are also matched by name (stripped for very large bboxes).
+    "real estate":          [
+        '["office"="estate_agent"]',
+        '["office"="property_management"]',
+        '["office"]["name"~"real estate|realty|realtor|properties|housing|builders",i]',
+    ],
+    "property management":  [
+        '["office"="property_management"]',
+        '["office"]["name"~"property management|facility management|facilities management|lettings",i]',
+    ],
+    "hospital":             ['["amenity"="hospital"]', '["healthcare"="hospital"]'],
+    "immigration consultant": [
+        '["office"]["name"~"immigration|visa|migration|citizenship",i]',
+    ],
+    "tourism":              [
+        '["shop"="travel_agency"]',
+        '["office"="travel_agent"]',
+        '["office"]["name"~"tours|travels|tourism",i]',
+    ],
     "auto repair":          ['["shop"="car_repair"]'],
     "gym":                  ['["leisure"="fitness_centre"]', '["leisure"="sports_centre"]'],
     "hair salon":           ['["shop"="hairdresser"]'],
@@ -962,10 +982,16 @@ async def scrape_all_sources(
     if brave_results:
         merged = _merge_sources(merged, brave_results)
 
+    # Drop places that aren't the searched type (pharmacies in a hospital
+    # search, interior designers in a design-agency search) by category.
+    from workers.business_types import filter_relevant
+    merged, off_type = filter_relevant(business_type, merged)
+
     log.info(
-        "[scrape_all_sources] %s / %s → gmaps=%d osm=%d overture=%d brave=%d merged=%d",
+        "[scrape_all_sources] %s / %s → gmaps=%d osm=%d overture=%d brave=%d merged=%d off_type=%d",
         location_query, business_type,
         len(gmaps_results), len(osm_results), len(overture_results), len(brave_results), len(merged),
+        off_type,
     )
     osm_part = f"OpenStreetMap {len(osm_results)}"
     if osm_err is not None and loc_err is None:
@@ -973,6 +999,7 @@ async def scrape_all_sources(
     loc.source_summary = ", ".join(
         [f"Google Maps {len(gmaps_results)}", osm_part, f"Overture {len(overture_results)}"]
         + ([f"Brave {len(brave_results)}"] if brave_results else [])
+        + ([f"{off_type} removed as not {business_type}"] if off_type else [])
     )
 
     # Only fail when nothing came back AND the location/OSM raised; that's

@@ -45,6 +45,7 @@ import re
 import urllib.parse
 from typing import Optional
 
+from workers.business_types import maps_query
 from workers.scraper import OsmBusiness, ScraperError
 
 log = logging.getLogger("eluinstnt.gmaps")
@@ -282,7 +283,8 @@ async def scrape_gmaps(
         log.warning("playwright not installed: %s — skipping Google Maps", exc)
         return []
 
-    query = _build_query_string(business_type, location_query)
+    # Some types search better under another phrase ("tourism" → "travel agency").
+    query = _build_query_string(maps_query(business_type), location_query)
     if not query:
         return []
 

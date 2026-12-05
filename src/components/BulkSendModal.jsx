@@ -48,12 +48,27 @@ import {
 
 const STATUS_LABEL = {
   "": "All Status",
+  new: "New",
   draft: "Draft",
   sent: "Sent",
   opened: "Opened",
   replied: "Replied",
   bounced: "Bounced",
+  failed: "Failed",
 };
+
+// Every Leads-screen filter in force, so the modal never says "All" while a
+// type / signal / quality filter is narrowing the audience.
+function describeFilter(f = {}) {
+  const parts = [`Status: ${STATUS_LABEL[f.status || ""] || f.status}`];
+  if (f.business_type) parts.push(`Type: ${f.business_type}`);
+  if (f.signal_type) parts.push(`Signal: ${f.signal_type === "funding" ? "in the news" : f.signal_type}`);
+  else if (f.min_signal) parts.push("Signal: hot");
+  else if (f.has_signal) parts.push("Signal: any");
+  if (f.min_realness) parts.push(`Realness ≥ ${f.min_realness}`);
+  if (f.search) parts.push(`Search: “${f.search}”`);
+  return parts.join(" · ");
+}
 
 const PROBE_LABEL = {
   smtp: "SMTP delivery",
@@ -274,8 +289,13 @@ export default function BulkSendModal({
 
   if (!open) return null;
 
-  const statusLabel = STATUS_LABEL[filter?.status || ""] || "All Status";
-  const audienceLabel = title ? `List: ${title}` : `Status: ${statusLabel}`;
+  const narrowed = Boolean(
+    filter?.business_type || filter?.has_signal || filter?.min_realness || filter?.search,
+  );
+  const statusLabel = narrowed
+    ? "Filtered"
+    : STATUS_LABEL[filter?.status || ""] || "All Status";
+  const audienceLabel = title ? `List: ${title}` : describeFilter(filter);
 
   return (
     <div className="bsm-mask" onMouseDown={onClose}>

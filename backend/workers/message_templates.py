@@ -2,7 +2,8 @@
 EluInstnt — Message templates
 ===============================
 Reusable outreach emails (``message_templates`` table) whose subject and body
-may contain {placeholders} that are filled per lead at send time.
+may contain {placeholders} that are filled per lead at send time. Bodies from
+the rich editor are HTML (see workers/email_html.py); older ones plain text.
 
 Public surface:
     PLACEHOLDERS        — the supported {keys}, with a short description each
@@ -17,6 +18,7 @@ from typing import Any, Mapping, Optional
 
 import config
 from db.connection import fetch_one
+from workers import email_html
 
 PLACEHOLDERS: list[dict[str, str]] = [
     {"key": "business_name", "description": "Business name"},
@@ -52,10 +54,19 @@ def _values(lead: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
-def render(text: str, lead: Mapping[str, Any]) -> str:
+def render(text: str, lead: Mapping[str, Any], *, as_html: Optional[bool] = None) -> str:
     """Fill {placeholders} for one lead. Unknown {keys} are left as typed so a
-    typo shows up in the preview instead of silently vanishing."""
+    typo shows up in the preview instead of silently vanishing.
+
+    Rich-editor bodies are HTML (auto-detected unless ``as_html`` is given):
+    there the values are HTML-escaped, so "A & B Bakery" can't break markup.
+    Subjects are always plain text.
+    """
     values = _values(dict(lead))
+    if as_html is None:
+        as_html = email_html.looks_like_html(text)
+    if as_html:
+        values = {k: email_html.escape_value(v) for k, v in values.items()}
     return _PLACEHOLDER_RE.sub(lambda m: values.get(m.group(1), m.group(0)), text or "")
 
 

@@ -32,6 +32,8 @@ from urllib.parse import urlparse
 
 import aiosmtplib
 
+from workers import email_html
+
 log = logging.getLogger("eluinstnt.sender")
 
 
@@ -132,7 +134,12 @@ def build_message(
     list_unsubscribe: Optional[str] = None,
     one_click_unsubscribe: bool = False,
     plaintext_only: bool = False,
+    html_body: Optional[str] = None,
 ) -> EmailMessage:
+    """``html_body`` — a formatted (rich-editor) body, already email-ready.
+    When given, the email always carries it as the HTML part (with
+    ``plaintext`` as the text fallback): the formatting IS the message, so
+    ``plaintext_only`` never drops it."""
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = to
@@ -164,9 +171,10 @@ def build_message(
     # Plaintext-only cold sends: skip the HTML alternative entirely. A single-part
     # text/plain email reads as a real person's note (not a multipart/HTML blast) and
     # can't carry a pixel — the right shape when open-tracking is off / not possible.
-    if plaintext_only:
+    if plaintext_only and not html_body:
         return msg
-    html_body = _plaintext_to_html(plaintext)
+    if not html_body:
+        html_body = _plaintext_to_html(plaintext)
     if tracking_pixel_url:
         html_body = _with_tracking_pixel(html_body, tracking_pixel_url)
     msg.add_alternative(html_body, subtype="html")
@@ -257,11 +265,20 @@ async def send_email(
         except Exception:  # noqa: BLE001
             list_unsubscribe = f"<{mailto}>"
 
+    # Rich-editor templates are HTML: send that formatting (sanitized, inline
+    # styles) with a readable text fallback. Plain drafts are unchanged.
+    rich_html = None
+    plaintext = body
+    if email_html.looks_like_html(body):
+        rich_html = email_html.to_email_html(body)
+        plaintext = email_html.to_plaintext(email_html.sanitize(body))
+
     msg = build_message(
         sender=from_header,
         to=to,
         subject=subject,
-        plaintext=body,
+        plaintext=plaintext,
+        html_body=rich_html,
         tracking_pixel_url=pixel_url,
         reply_to=cfg["email"],
         message_id=message_id,

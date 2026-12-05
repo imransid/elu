@@ -755,6 +755,196 @@ button, a, input, select, textarea,
   color: var(--color-text-muted);
 }
 
+/* Borderless field that sits in a card row (Mailer Compose: To / Subject /
+   From name, then the body). The row carries the divider and the focus cue. */
+.bare-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 12px 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--color-text-primary);
+  font-size: 13.5px;
+  font-family: var(--font-sans);
+}
+
+.bare-input::placeholder {
+  color: var(--color-text-muted);
+}
+
+.compose-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--color-surface-300);
+  cursor: text;
+}
+
+.compose-row-label {
+  width: 76px;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-tertiary);
+  transition: color 0.15s ease;
+}
+
+.compose-row:focus-within .compose-row-label {
+  color: var(--color-brand-300);
+}
+
+/* --- Email page: how a rich email body looks to the recipient (editor,
+   previews, Lead detail). Keep in step with _TAG_STYLES / _WRAPPER_STYLE in
+   backend/workers/email_html.py, which inlines the same look into sends. --- */
+.email-paper {
+  background: #ffffff;
+  color: #222222;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.email-paper p { margin: 0 0 14px; }
+.email-paper h1 { margin: 20px 0 10px; font-size: 24px; line-height: 1.3; font-weight: 700; color: #111; }
+.email-paper h2 { margin: 18px 0 8px; font-size: 20px; line-height: 1.3; font-weight: 700; color: #111; }
+.email-paper h3 { margin: 16px 0 6px; font-size: 16px; line-height: 1.35; font-weight: 700; color: #111; }
+.email-paper h4 { margin: 14px 0 6px; font-size: 14px; line-height: 1.4; font-weight: 700; color: #111; }
+.email-paper ul, .email-paper ol { margin: 0 0 14px; padding-left: 22px; }
+.email-paper ul { list-style: disc; }
+.email-paper ol { list-style: decimal; }
+.email-paper li { margin: 0 0 4px; }
+.email-paper a { color: #2563eb; text-decoration: underline; }
+.email-paper b, .email-paper strong { font-weight: 700; }
+.email-paper blockquote { margin: 0 0 14px; padding-left: 12px; border-left: 3px solid #d4d4d8; color: #52525b; }
+.email-paper > :first-child { margin-top: 0; }
+.email-paper > :last-child { margin-bottom: 0; }
+
+/* --- Rich text editor (Send Mail templates) --- */
+.rte {
+  position: relative;
+  border: 1px solid var(--color-surface-300);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-200);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.rte.is-focused {
+  border-color: var(--color-brand-500);
+  box-shadow: 0 0 0 3px rgba(109, 40, 217, 0.15);
+}
+
+.rte.is-disabled { opacity: 0.6; }
+
+.rte-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--color-surface-300);
+}
+
+.rte-btn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rte-btn:hover:not(:disabled) {
+  background: var(--color-surface-300);
+  color: var(--color-text-primary);
+}
+
+.rte-btn.is-active {
+  background: rgba(109, 40, 217, 0.16);
+  color: var(--color-brand-300);
+}
+
+.rte-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.rte-color-bar {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 3px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.rte-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: var(--color-surface-300);
+}
+
+.rte-content {
+  position: relative;
+  padding: 16px 18px;
+  outline: none;
+  border-radius: 0 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px);
+  cursor: text;
+}
+
+.rte-content[data-empty="true"]::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  top: 16px;
+  left: 18px;
+  color: #9ca3af;
+  pointer-events: none;
+}
+
+.rte-popover {
+  position: absolute;
+  top: 44px;
+  left: 8px;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  background: var(--color-surface-150);
+  border: 1px solid var(--color-surface-300);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+}
+
+.rte-popover-error {
+  flex-basis: 100%;
+  font-size: 11.5px;
+  color: var(--color-accent-red);
+}
+
+.rte-colors { gap: 8px; padding: 10px; }
+
+.rte-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--color-surface-150);
+  box-shadow: 0 0 0 1px var(--color-surface-300);
+  cursor: pointer;
+}
+
+.rte-swatch.is-active,
+.rte-swatch:hover {
+  box-shadow: 0 0 0 2px var(--color-brand-500);
+}
+
 /* --- Select Dropdown --- */
 .select {
   appearance: none;
@@ -1056,6 +1246,20 @@ button, a, input, select, textarea,
 .data-table tr {
   cursor: pointer;
   transition: background 0.1s ease;
+}
+
+/* Action column pinned to the right edge, so it stays reachable when the
+   user's chosen columns make the table scroll sideways (Send Mail lists). */
+.data-table .cell-sticky-end {
+  position: sticky;
+  right: 0;
+  background: var(--color-surface-150);
+  box-shadow: -10px 0 10px -10px rgba(0, 0, 0, 0.35);
+}
+
+.data-table th.cell-sticky-end {
+  background: var(--color-surface-100);
+  z-index: 2;
 }
 
 

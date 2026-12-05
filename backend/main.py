@@ -47,6 +47,7 @@ from workers import tracking_diagnostic
 from workers import ollama_client as ollama_client
 from workers import llm_client, claude_client
 from workers import leads_io
+from workers.lead_filters import lead_filter_clause
 from workers import whatsapp_writer
 from workers import mailer
 from workers import email_accounts
@@ -251,6 +252,7 @@ async def export_leads(
     pipeline_run_id: int | None = None,
     status: str | None = None,
     format: str = "xlsx",
+    columns: str | None = None,
 ):
     """Stream an .xlsx (default) or .csv download of all (or filtered) leads.
 
@@ -258,14 +260,18 @@ async def export_leads(
         pipeline_run_id: Limit to one pipeline run.
         status:          Limit to leads whose latest email has this status.
         format:          "xlsx" or "csv".
+        columns:         Comma-separated lead-table column ids (the UI's
+                         shared Columns choice); omitted = full column set.
     """
     if format not in ("xlsx", "csv"):
         raise HTTPException(status_code=400, detail="format must be 'xlsx' or 'csv'")
     exporter = leads_io.export_leads_to_csv if format == "csv" else leads_io.export_leads_to_xlsx
+    column_ids = [c.strip() for c in (columns or "").split(",") if c.strip()] or None
     try:
         blob = await exporter(
             pipeline_run_id=pipeline_run_id,
             status_filter=status,
+            columns=column_ids,
         )
     except RuntimeError as e:
         # openpyxl missing — surface a usable error to the UI.
@@ -735,71 +741,40 @@ async def get_leads(
     search: str = None,
     is_software: bool = None,
     has_signal: bool = None,
+    signal_type: str = None,
+    min_signal: int = None,
     min_realness: int = None,
     sort: str = "recent",
 ):
     """
     Get paginated leads list, sorted by created_at DESC (newest first).
-    Supports filtering by status, country, business_type, search, and
-    is_software (the "Software / App-Dev Companies" flag).
 
-    ``has_signal=true`` keeps only leads with a fresh intent signal
-    (signal_score > 0). ``sort=signal`` orders the hottest leads first,
-    so the user can work the timing-triggered leads before they go stale.
+    Filters (shared with the bulk "Send Mail" via workers/lead_filters.py):
+    ``search``, ``status`` (latest email's status, or "new" = no email yet),
+    ``business_type``, ``country``, ``is_software``; ``has_signal`` (any
+    intent signal), ``signal_type`` (hiring / funding / tech), ``min_signal``
+    (score floor — 35+ means a hiring or news trigger); ``min_realness``.
+    ``sort=signal`` / ``sort=realness`` order by those scores.
     """
     try:
-        # Build dynamic query with filters
-        conditions = []
-        params = []
-        param_idx = 1  # asyncpg uses $1, $2, etc.
+        where, params = lead_filter_clause(
+            status=status, country=country, business_type=business_type,
+            search=search, is_software=is_software, has_signal=has_signal,
+            signal_type=signal_type, min_signal=min_signal,
+            min_realness=min_realness,
+        )
+        where_clause = f"WHERE {where}" if where else ""
+        param_idx = len(params) + 1
 
-        if country:
-            conditions.append(f"l.country = ${param_idx}")
-            params.append(country)
-            param_idx += 1
-
-        if business_type:
-            conditions.append(f"l.business_type = ${param_idx}")
-            params.append(business_type)
-            param_idx += 1
-
-        if is_software is not None:
-            conditions.append(f"l.is_software_lead = ${param_idx}")
-            params.append(is_software)
-            param_idx += 1
-
-        if search:
-            conditions.append(
-                f"(l.business_name ILIKE ${param_idx} OR l.email ILIKE ${param_idx} "
-                f"OR l.name ILIKE ${param_idx} OR l.phone ILIKE ${param_idx})"
-            )
-            params.append(f"%{search}%")
-            param_idx += 1
-
-        if status:
-            # Filter by email status — join with emails table
-            conditions.append(f"e.status = ${param_idx}")
-            params.append(status)
-            param_idx += 1
-
-        if has_signal:
-            conditions.append("l.signal_score > 0")
-
-        if min_realness is not None:
-            # Filter out likely-fake/low-quality leads by realness score (0-100).
-            conditions.append(f"l.realness_score >= ${param_idx}")
-            params.append(min_realness)
-            param_idx += 1
-
-        where_clause = " AND ".join(conditions)
-        if where_clause:
-            where_clause = "WHERE " + where_clause
-
-        # Count total for pagination
+        # Count with the same latest-email join as the rows below, so the
+        # total and the pages agree (a status filter used to count leads with
+        # ANY email of that status but list only those whose LATEST matches).
         count_query = f"""
-            SELECT COUNT(DISTINCT l.id) as count
+            SELECT COUNT(*) as count
             FROM leads l
-            LEFT JOIN emails e ON e.lead_id = l.id
+            LEFT JOIN LATERAL (
+                SELECT status FROM emails WHERE lead_id = l.id ORDER BY created_at DESC LIMIT 1
+            ) e ON true
             {where_clause}
         """
         total = await fetch_one(count_query, *params)
@@ -811,10 +786,11 @@ async def get_leads(
             SELECT l.*,
                    e.status as email_status,
                    e.sent_at as email_sent_at,
+                   e.subject as draft_subject,
                    wa.id as has_analysis
             FROM leads l
             LEFT JOIN LATERAL (
-                SELECT status, sent_at FROM emails WHERE lead_id = l.id ORDER BY created_at DESC LIMIT 1
+                SELECT status, sent_at, subject FROM emails WHERE lead_id = l.id ORDER BY created_at DESC LIMIT 1
             ) e ON true
             LEFT JOIN LATERAL (
                 SELECT id FROM website_analysis WHERE lead_id = l.id LIMIT 1
@@ -836,6 +812,23 @@ async def get_leads(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch leads: {str(e)}")
+
+
+# Declared before /api/leads/{lead_id} so "types" isn't parsed as an id.
+@app.get("/api/leads/types")
+async def get_lead_types():
+    """Business types present in the leads table, most common first — the
+    options of the Leads screen's Type filter."""
+    rows = await fetch_all(
+        """
+        SELECT LOWER(TRIM(business_type)) AS value, COUNT(*)::int AS count
+        FROM leads
+        WHERE COALESCE(TRIM(business_type), '') <> ''
+        GROUP BY 1
+        ORDER BY count DESC, value
+        """
+    )
+    return {"types": serialize_rows(rows)}
 
 
 @app.get("/api/leads/{lead_id}")
@@ -1139,8 +1132,19 @@ async def get_pipeline_run(run_id: int):
         if not run:
             raise HTTPException(status_code=404, detail="Pipeline run not found")
 
+        # Latest email status/subject too, so the live view can show the
+        # same columns as the Leads screen (Status, Email subject).
         leads = await fetch_all(
-            "SELECT * FROM leads WHERE pipeline_run_id = $1 ORDER BY created_at DESC",
+            """
+            SELECT l.*, e.status AS email_status, e.subject AS draft_subject
+            FROM leads l
+            LEFT JOIN LATERAL (
+                SELECT status, subject FROM emails
+                WHERE lead_id = l.id ORDER BY created_at DESC LIMIT 1
+            ) e ON true
+            WHERE l.pipeline_run_id = $1
+            ORDER BY l.created_at DESC
+            """,
             run_id
         )
 
@@ -1504,10 +1508,18 @@ async def scan_replies_now():
 # table — picked by the same filters as the dashboard.
 
 class BulkSendFilter(BaseModel):
+    # Every Leads-screen filter must be listed here: pydantic drops unknown
+    # fields, and a dropped filter would widen the send to more leads than
+    # the list shows. Applied by workers/lead_filters.py.
     status: Optional[str] = None
     country: Optional[str] = None
     business_type: Optional[str] = None
     search: Optional[str] = None
+    is_software: Optional[bool] = None
+    has_signal: Optional[bool] = None
+    signal_type: Optional[str] = None
+    min_signal: Optional[int] = None
+    min_realness: Optional[int] = None
     pipeline_run_id: Optional[int] = None   # one saved search list (Send Mail screen)
     lead_ids: Optional[list[int]] = None    # an explicit selection of leads
     template_id: Optional[int] = None       # send this saved template instead of each lead's draft
@@ -2246,16 +2258,20 @@ async def mailer_status(account_id: int = 0):
 
 
 @app.get("/api/mailer/inbox")
-async def mailer_inbox(limit: int = 50, account_id: int = 0):
-    """List unread messages from the selected account's INBOX, newest-first.
+async def mailer_inbox(limit: int = 50, account_id: int = 0, unread_only: bool = False):
+    """List recent messages from the selected account's INBOX, newest-first,
+    each flagged ``unread`` from the server; ``unread_only`` keeps just those.
 
     Returns at most ``limit`` messages (capped at 200 internally to
-    protect the IMAP server from us). Messages are NOT marked as read
-    by this call — users have to explicitly open one for that.
+    protect the IMAP server from us). Listing doesn't mark anything read —
+    opening a message (GET /api/mailer/inbox/{uid}) does.
     """
-    messages = await mailer.list_unread(limit=limit, account_id=account_id)
+    messages = await mailer.list_inbox(
+        limit=limit, account_id=account_id, unread_only=unread_only,
+    )
     return {
         "count": len(messages),
+        "unread": sum(1 for m in messages if m.unread),
         "messages": [m.to_dict() for m in messages],
     }
 

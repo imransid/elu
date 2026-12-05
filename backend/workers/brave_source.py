@@ -69,6 +69,8 @@ _LOCAL_TYPES = frozenset({
     "veterinarian", "photographer", "landscaper", "roofing", "hvac",
     "cleaning service", "pest control", "insurance agent", "financial advisor",
     "florist", "bakery", "coffee shop", "spa",
+    "real estate", "property management", "hospital", "immigration consultant",
+    "tourism",
 })
 
 # SERP titles of directory listicles ("Top 20+ IT Companies in Oslo", "The 10

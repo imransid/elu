@@ -1,10 +1,15 @@
 /**
  * EluInstnt — Mailer Screen
  * ===========================
- * Three tabs:
- *   1. Inbox    — list of unread messages from IMAP
- *   2. Compose  — send a one-off email with attachments + signature
- *   3. Status   — SMTP + IMAP connection health, signature editor
+ * Four tabs:
+ *   1. Inbox    — recent IMAP mail (unread marked; "Unread only" filter),
+ *                 opening one marks it read; Reply opens Compose
+ *   2. Sent     — the account's Sent folder; Follow up opens Compose
+ *   3. Compose  — send a one-off email with attachments + signature
+ *   4. Status   — SMTP + IMAP health, accounts, signature + templates
+ *
+ * Layout follows the rest of the app: card lists + a reading card (like
+ * Send Mail's lists), Settings-style card headers, full-width columns.
  *
  * Compose tab features:
  *   - Multiple file attachments (drag-drop OR file picker), 15MB total cap
@@ -16,16 +21,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
+  AlertTriangle,
+  FileText,
   Inbox,
+  Loader2,
   Mail,
   Paperclip,
+  PenLine,
   Plus,
   RefreshCw,
+  Reply,
   Send,
+  Server,
   ShieldAlert,
   ShieldCheck,
   SquarePen,
   Trash2,
+  Users,
   Wifi,
   WifiOff,
   X,
@@ -132,275 +144,412 @@ function badgeStyle(color) {
   };
 }
 
-// ----- Inbox tab (unchanged from previous version) -------------------------
+// ----- Shared bits ------------------------------------------------------------
+const ellipsis = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
+
+const sectionLabel = {
+  fontSize: 11,
+  fontWeight: 600,
+  letterSpacing: 0.5,
+  textTransform: "uppercase",
+  color: "var(--color-text-tertiary)",
+};
+
+// Card with the same header as Settings' <Section> (icon + title + actions),
+// minus its page-flow margin so cards can sit in grids and columns.
+function Panel({ icon: Icon, title, actions, children, style }) {
+  return (
+    <section className="glass-card" style={style}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+        <Icon size={16} style={{ color: "var(--color-brand-500)", flexShrink: 0 }} />
+        <span style={{ flex: 1, fontSize: 14, fontWeight: 600, color: "var(--color-text-primary)" }}>
+          {title}
+        </span>
+        {actions}
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>{children}</div>
+    </section>
+  );
+}
+
+function EmptyState({ icon: Icon, title, text, spin = false, tone }) {
+  return (
+    <div
+      style={{
+        flex: 1,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 8,
+        padding: "48px 24px",
+        textAlign: "center",
+      }}
+    >
+      <div
+        style={{
+          width: 44,
+          height: 44,
+          borderRadius: "50%",
+          display: "grid",
+          placeItems: "center",
+          background: tone === "error" ? "rgba(239, 68, 68, 0.12)" : "var(--color-surface-200)",
+          color: tone === "error" ? "var(--color-accent-red)" : "var(--color-text-tertiary)",
+        }}
+      >
+        <Icon size={20} className={spin ? "animate-spin" : undefined} />
+      </div>
+      {title && (
+        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--color-text-primary)" }}>{title}</div>
+      )}
+      {text && (
+        <div style={{ fontSize: 12.5, color: "var(--color-text-tertiary)", maxWidth: 360, lineHeight: 1.5 }}>
+          {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const initialOf = (name) => ([...(name || "").trim()][0] || "?").toUpperCase();
+
+function fullDate(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleString(undefined, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+// ----- Inbox / Sent -------------------------------------------------------------
 // Shared mailbox view used by both the Inbox and Sent tabs. ``folder`` is
 // "inbox" or "sent"; the only differences are which endpoint loads the list,
 // the copy, and whether each row shows the sender (inbox) or recipient (sent).
-function MailboxView({ status, accountId = 0, folder = "inbox" }) {
+// Laid out like Send Mail's lists: message cards on the left, the open
+// message in a card on the right.
+function MailboxView({ status, accountId = 0, folder = "inbox", onReply }) {
   const isSent = folder === "sent";
-  const [inbox, setInbox] = useState(null);
+  const [box, setBox] = useState(null); // { messages, error } from the last load
   const [loading, setLoading] = useState(true);
+  const [unreadOnly, setUnreadOnly] = useState(false);
   const [selected, setSelected] = useState(null);
+  const openIdRef = useRef(0);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const data = isSent
         ? await getMailerSent(50, accountId)
-        : await getMailerInbox(50, accountId);
-      setInbox(data);
+        : await getMailerInbox(50, accountId, unreadOnly);
+      setBox({ messages: data.messages || [] });
     } catch (err) {
-      setInbox({ count: 0, messages: [], error: err.message });
+      setBox({ messages: [], error: err.response?.data?.detail || err.message });
     }
     setLoading(false);
-  }, [accountId, isSent]);
+  }, [accountId, isSent, unreadOnly]);
 
   useEffect(() => {
-    // Re-fetch whenever IMAP comes up OR the selected account changes.
+    // Re-fetch whenever IMAP comes up, the account changes or the filter flips;
+    // drop the old list so another account's mail never lingers on screen.
     setSelected(null);
+    setBox(null);
     if (status?.imap_ok) load();
-  }, [status?.imap_ok, accountId, load]);
+  }, [status?.imap_ok, load]);
 
-  const openMessage = async (uid) => {
-    setSelected({ uid, loading: true });
+  const openMessage = async (msg) => {
+    const myId = ++openIdRef.current;
+    // Show the header straight away; the body follows.
+    setSelected({ ...msg, body: undefined, loading: true });
     try {
-      setSelected(await getMailerMessage(uid, accountId, folder));
+      const full = await getMailerMessage(msg.uid, accountId, folder);
+      if (myId !== openIdRef.current) return; // a later click won
+      setSelected(full);
+      // Opening marks it read on the server; mirror that in the list.
+      if (msg.unread) {
+        setBox((b) => b && {
+          ...b,
+          messages: b.messages.map((m) => (m.uid === msg.uid ? { ...m, unread: false } : m)),
+        });
+      }
     } catch (err) {
-      setSelected({ uid, error: err.message });
+      if (myId !== openIdRef.current) return;
+      setSelected({ ...msg, loading: false, error: err.response?.data?.detail || err.message });
     }
   };
 
   if (!status?.imap_ok) {
     return (
-      <div
-        style={{
-          padding: "40px",
-          textAlign: "center",
-          color: "var(--color-text-muted)",
-        }}
-      >
-        <WifiOff size={32} style={{ opacity: 0.5, marginBottom: 12 }} />
-        <div style={{ fontSize: 14, marginBottom: 4 }}>
-          IMAP is not connected.
-        </div>
-        <div style={{ fontSize: 12 }}>
-          {status?.imap_error ||
-            "Configure IMAP credentials in .env to view your inbox."}
-        </div>
+      <div className="glass-card" style={{ height: "100%", display: "flex" }}>
+        <EmptyState
+          icon={WifiOff}
+          title="IMAP is not connected"
+          text={status?.imap_error || "Add the account's IMAP login on the Status tab to read mail here."}
+        />
       </div>
     );
   }
 
+  const messages = box?.messages || [];
+  const unreadCount = messages.filter((m) => m.unread).length;
+  const countText =
+    loading && !box
+      ? "loading…"
+      : isSent
+        ? `${messages.length} sent`
+        : `${messages.length} · ${unreadCount} unread`;
+
+  let list;
+  if (loading && !box) {
+    list = <EmptyState icon={Loader2} spin text={isSent ? "Fetching sent mail…" : "Fetching your inbox…"} />;
+  } else if (box?.error) {
+    list = <EmptyState icon={AlertTriangle} tone="error" title="Couldn't load messages" text={box.error} />;
+  } else if (messages.length === 0) {
+    list = (
+      <EmptyState
+        icon={isSent ? Send : Inbox}
+        title={isSent ? "No sent mail" : unreadOnly ? "No unread mail" : "Your inbox is empty"}
+        text={isSent ? "Emails you send from this account show up here." : "New mail shows up here."}
+      />
+    );
+  } else {
+    list = messages.map((msg) => (
+      <MessageCard
+        key={msg.uid}
+        msg={msg}
+        isSent={isSent}
+        active={selected?.uid === msg.uid}
+        onOpen={() => openMessage(msg)}
+      />
+    ));
+  }
+
   return (
-    <div style={{ display: "flex", height: "100%", gap: 12 }}>
-      <div
-        style={{
-          flex: "0 0 380px",
-          borderRight: "1px solid var(--color-surface-300)",
-          overflow: "auto",
-          paddingRight: 12,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: 12,
-          }}
-        >
-          <div style={{ fontSize: 13, color: "var(--color-text-tertiary)" }}>
-            {loading
-              ? "Loading…"
-              : `${inbox?.count ?? 0} ${isSent ? "sent" : "unread"}`}
-          </div>
+    <div style={{ display: "flex", height: "100%", gap: 16 }}>
+      <div style={{ width: 360, flexShrink: 0, display: "flex", flexDirection: "column", gap: 10, minHeight: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 30 }}>
+          <span style={{ ...sectionLabel, flex: 1 }}>
+            {isSent ? "Sent" : "Inbox"} · {countText}
+          </span>
+          {!isSent && (
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                color: "var(--color-text-secondary)",
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <input type="checkbox" checked={unreadOnly} onChange={(e) => setUnreadOnly(e.target.checked)} />
+              Unread only
+            </label>
+          )}
           <button
             type="button"
-            className="btn btn-ghost"
+            className="icon-btn"
             onClick={load}
             disabled={loading}
             title={isSent ? "Refresh sent" : "Refresh inbox"}
+            aria-label={isSent ? "Refresh sent" : "Refresh inbox"}
           >
-            <RefreshCw size={12} />
+            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
           </button>
         </div>
-
-        {loading && !inbox && (
-          <div
-            style={{
-              color: "var(--color-text-muted)",
-              fontSize: 12,
-              padding: "20px 0",
-            }}
-          >
-            {isSent ? "Fetching sent messages…" : "Fetching unread messages…"}
-          </div>
-        )}
-        {inbox && inbox.count === 0 && (
-          <div
-            style={{
-              padding: "40px 20px",
-              textAlign: "center",
-              color: "var(--color-text-muted)",
-            }}
-          >
-            {isSent ? (
-              <Send size={28} style={{ opacity: 0.5, marginBottom: 8 }} />
-            ) : (
-              <Inbox size={28} style={{ opacity: 0.5, marginBottom: 8 }} />
-            )}
-            <div style={{ fontSize: 13 }}>
-              {isSent ? "No sent messages." : "No unread messages."}
-            </div>
-          </div>
-        )}
-
-        {inbox?.messages?.map((msg) => (
-          <button
-            key={msg.uid}
-            type="button"
-            onClick={() => openMessage(msg.uid)}
-            style={{
-              display: "block",
-              width: "100%",
-              textAlign: "left",
-              padding: "10px 12px",
-              marginBottom: 6,
-              background:
-                selected?.uid === msg.uid
-                  ? "var(--color-surface-300)"
-                  : "var(--color-surface-200)",
-              border: "1px solid var(--color-surface-300)",
-              borderRadius: "var(--radius-md)",
-              cursor: "pointer",
-              color: "var(--color-text-primary)",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                fontSize: 12,
-                marginBottom: 2,
-              }}
-            >
-              <span
-                style={{
-                  fontWeight: 600,
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  maxWidth: "60%",
-                }}
-              >
-                {msg.from_name || msg.from_email}
-              </span>
-              <span style={{ color: "var(--color-text-muted)", fontSize: 11 }}>
-                {timeAgo(msg.date)}
-              </span>
-            </div>
-            <div
-              style={{
-                fontSize: 13,
-                fontWeight: 500,
-                marginBottom: 4,
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {msg.subject}
-            </div>
-            <div
-              style={{
-                fontSize: 12,
-                color: "var(--color-text-secondary)",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {msg.preview}
-            </div>
-          </button>
-        ))}
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            paddingRight: 2,
+          }}
+        >
+          {list}
+        </div>
       </div>
 
-      <div style={{ flex: 1, overflow: "auto", padding: "0 4px" }}>
-        {!selected && (
-          <div
-            style={{
-              padding: "40px",
-              textAlign: "center",
-              color: "var(--color-text-muted)",
-            }}
-          >
-            Select a message to read it.
-          </div>
-        )}
-        {selected?.loading && (
-          <div style={{ padding: 20, color: "var(--color-text-muted)" }}>
-            Loading message…
-          </div>
-        )}
-        {selected?.error && (
-          <div style={{ padding: 20, color: "#ef4444" }}>
-            Error: {selected.error}
-          </div>
-        )}
-        {selected &&
-          !selected.loading &&
-          !selected.error &&
-          selected.body !== undefined && (
-            <div>
-              <div style={{ marginBottom: 12 }}>
-                <div
-                  style={{
-                    fontSize: 16,
-                    fontWeight: 600,
-                    color: "var(--color-text-primary)",
-                    marginBottom: 4,
-                  }}
-                >
-                  {selected.subject}
-                </div>
-                <div
-                  style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}
-                >
-                  {isSent ? "To " : "From "}
-                  {selected.from_name || selected.from_email}
-                  {selected.from_name && (
-                    <span style={{ color: "var(--color-text-muted)" }}>
-                      {" "}
-                      · {selected.from_email}
-                    </span>
-                  )}
-                  {selected.date && (
-                    <span style={{ color: "var(--color-text-muted)" }}>
-                      {" "}
-                      · {timeAgo(selected.date)}
-                    </span>
-                  )}
-                </div>
-              </div>
-              <div
-                style={{
-                  fontSize: 13,
-                  color: "var(--color-text-secondary)",
-                  whiteSpace: "pre-wrap",
-                  lineHeight: 1.6,
-                  padding: 16,
-                  background: "var(--color-surface-200)",
-                  border: "1px solid var(--color-surface-300)",
-                  borderRadius: "var(--radius-md)",
-                }}
-              >
-                {selected.body || "(empty body)"}
-              </div>
-            </div>
-          )}
+      <div
+        className="glass-card"
+        style={{ flex: 1, minWidth: 0, padding: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}
+      >
+        <MessagePane selected={selected} isSent={isSent} onReply={onReply} />
       </div>
     </div>
+  );
+}
+
+function MessageCard({ msg, isSent, active, onOpen }) {
+  const who = msg.from_name || msg.from_email || (isSent ? "(no recipient)" : "(unknown sender)");
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      style={{
+        flexShrink: 0,
+        width: "100%",
+        textAlign: "left",
+        padding: "12px 14px",
+        borderRadius: "var(--radius-lg)",
+        border: `1px solid ${active ? "var(--color-brand-500)" : "var(--color-surface-300)"}`,
+        background: active ? "var(--color-surface-200)" : "var(--color-surface-150)",
+        boxShadow: active ? "var(--shadow-glow)" : "none",
+        cursor: "pointer",
+        fontFamily: "var(--font-sans)",
+        transition: "border-color 0.15s ease, background 0.15s ease",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        {msg.unread && (
+          <span
+            aria-label="Unread"
+            style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--color-brand-500)", flexShrink: 0 }}
+          />
+        )}
+        <span
+          style={{
+            ...ellipsis,
+            flex: 1,
+            minWidth: 0,
+            fontSize: 13,
+            fontWeight: msg.unread ? 700 : 600,
+            color: "var(--color-text-primary)",
+          }}
+          title={msg.from_email || undefined}
+        >
+          {isSent ? `To: ${who}` : who}
+        </span>
+        <span style={{ fontSize: 11, color: "var(--color-text-muted)", flexShrink: 0 }}>{timeAgo(msg.date)}</span>
+      </div>
+      <div
+        style={{
+          ...ellipsis,
+          marginTop: 4,
+          fontSize: 13,
+          fontWeight: msg.unread ? 600 : 500,
+          color: msg.unread ? "var(--color-text-primary)" : "var(--color-text-secondary)",
+        }}
+      >
+        {msg.subject}
+      </div>
+      {msg.preview && (
+        <div
+          style={{
+            marginTop: 3,
+            fontSize: 12,
+            lineHeight: 1.45,
+            color: "var(--color-text-tertiary)",
+            display: "-webkit-box",
+            WebkitLineClamp: 2,
+            WebkitBoxOrient: "vertical",
+            overflow: "hidden",
+          }}
+        >
+          {msg.preview}
+        </div>
+      )}
+    </button>
+  );
+}
+
+function MessagePane({ selected, isSent, onReply }) {
+  if (!selected) {
+    return (
+      <EmptyState
+        icon={Mail}
+        title="Select a message"
+        text={isSent ? "Pick a sent email on the left to read it." : "Pick an email on the left to read it."}
+      />
+    );
+  }
+  if (selected.error) {
+    return <EmptyState icon={AlertTriangle} tone="error" title="Couldn't open this message" text={selected.error} />;
+  }
+  const who = selected.from_name || selected.from_email || "";
+  return (
+    <>
+      <div style={{ padding: "18px 20px 16px", borderBottom: "1px solid var(--color-surface-300)" }}>
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+          <div
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontSize: 17,
+              fontWeight: 700,
+              lineHeight: 1.35,
+              color: "var(--color-text-primary)",
+              wordBreak: "break-word",
+            }}
+          >
+            {selected.subject}
+          </div>
+          {onReply && selected.from_email && (
+            <button type="button" className="btn btn-secondary" onClick={() => onReply(selected)}>
+              <Reply size={14} />
+              {isSent ? "Follow up" : "Reply"}
+            </button>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
+          <div
+            aria-hidden="true"
+            style={{
+              width: 34,
+              height: 34,
+              flexShrink: 0,
+              borderRadius: "50%",
+              display: "grid",
+              placeItems: "center",
+              background: "rgba(109, 40, 217, 0.14)",
+              color: "var(--color-brand-300)",
+              fontWeight: 700,
+              fontSize: 14,
+            }}
+          >
+            {initialOf(who)}
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ ...ellipsis, fontSize: 13, fontWeight: 600, color: "var(--color-text-primary)" }}>
+              {isSent ? `To ${who}` : who}
+            </div>
+            {selected.from_name && selected.from_email && (
+              <div style={{ ...ellipsis, fontSize: 12, color: "var(--color-text-tertiary)" }}>
+                {selected.from_email}
+              </div>
+            )}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--color-text-muted)", flexShrink: 0 }}>{fullDate(selected.date)}</div>
+        </div>
+      </div>
+      <div style={{ flex: 1, overflowY: "auto", padding: "18px 20px 24px" }}>
+        {selected.loading ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--color-text-muted)" }}>
+            <Loader2 size={14} className="animate-spin" />
+            Loading message…
+          </div>
+        ) : (
+          <div
+            style={{
+              maxWidth: 820,
+              fontSize: 13.5,
+              lineHeight: 1.7,
+              color: "var(--color-text-secondary)",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {selected.body || "(empty body)"}
+          </div>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -454,8 +603,11 @@ function AttachmentChip({ file, onRemove }) {
   );
 }
 
-// ----- Compose tab (now with attachments + signature) ----------------------
-function ComposeTab({ status, accountId = 0, signatures }) {
+// ----- Compose tab (attachments + signature) ----------------------------------
+// The message card fills the width (email-client rows: To / Subject / From
+// name, then the body); the side column says which account sends and which
+// signature gets appended. ``draft`` pre-fills a Reply / Follow up.
+function ComposeTab({ status, accountId = 0, signatures, draft, onDraftUsed, onOpenStatus }) {
   const [to, setTo] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -467,6 +619,8 @@ function ComposeTab({ status, accountId = 0, signatures }) {
   const [result, setResult] = useState(null);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef(null);
+  const toRef = useRef(null);
+  const bodyRef = useRef(null);
 
   const templates = signatures?.templates || [];
   const defaultSignature = signatures?.default_signature || "";
@@ -479,6 +633,22 @@ function ComposeTab({ status, accountId = 0, signatures }) {
     setSigChoice(typeof def === "number" ? def : 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId, signatures]);
+
+  // A Reply / Follow up from Inbox or Sent: fill To + Subject, then write.
+  useEffect(() => {
+    if (!draft) {
+      toRef.current?.focus();
+      return;
+    }
+    setTo(draft.to || "");
+    setSubject(draft.subject || "");
+    setBody("");
+    setFiles([]);
+    setResult(null);
+    bodyRef.current?.focus();
+    onDraftUsed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft]);
 
   // Resolve the chosen signature to the text we'll show + append.
   const sigPreview =
@@ -549,35 +719,28 @@ function ComposeTab({ status, accountId = 0, signatures }) {
         setFiles([]);
       }
     } catch (err) {
-      setResult({ ok: false, error: err.message });
+      setResult({ ok: false, error: err.response?.data?.detail || err.message });
     }
     setSending(false);
   };
 
   if (!status?.smtp_ok) {
     return (
-      <div
-        style={{
-          padding: "40px",
-          textAlign: "center",
-          color: "var(--color-text-muted)",
-        }}
-      >
-        <ShieldAlert size={32} style={{ opacity: 0.5, marginBottom: 12 }} />
-        <div style={{ fontSize: 14, marginBottom: 4 }}>
-          SMTP is not connected.
-        </div>
-        <div style={{ fontSize: 12 }}>
-          {status?.smtp_error ||
-            "Configure SMTP credentials in .env to send mail."}
-        </div>
+      <div className="glass-card" style={{ height: "100%", display: "flex" }}>
+        <EmptyState
+          icon={ShieldAlert}
+          title="SMTP is not connected"
+          text={status?.smtp_error || "Add the account's SMTP login on the Status tab to send mail."}
+        />
       </div>
     );
   }
 
+  const missing = !to ? "Add a recipient" : !subject ? "Add a subject" : !body ? "Write a message" : "";
+
   return (
     <div
-      style={{ maxWidth: 760, padding: "0 4px" }}
+      style={{ height: "100%", overflowY: "auto" }}
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
@@ -609,81 +772,99 @@ function ComposeTab({ status, accountId = 0, signatures }) {
         </div>
       )}
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <input
-          className="input"
-          placeholder="From name (optional, e.g. Rafa)"
-          value={fromName}
-          onChange={(e) => setFromName(e.target.value)}
-        />
-        <input
-          className="input"
-          placeholder="To: someone@example.com"
-          value={to}
-          onChange={(e) => setTo(e.target.value)}
-          autoFocus
-        />
-        <input
-          className="input"
-          placeholder="Subject"
-          value={subject}
-          onChange={(e) => setSubject(e.target.value)}
-        />
-        <textarea
-          className="input"
-          placeholder="Write your message…"
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          rows={12}
-          style={{ resize: "vertical", fontFamily: "inherit" }}
-        />
-
-        {/* Attachments row — only shows once at least one file is selected */}
-        {files.length > 0 && (
+      <div style={{ display: "flex", gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
+        {/* Message */}
+        <section
+          className="glass-card"
+          style={{ flex: "1 1 560px", minWidth: 0, padding: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}
+        >
           <div
             style={{
               display: "flex",
-              flexWrap: "wrap",
-              gap: 6,
-              padding: 10,
-              background: "var(--color-surface-200)",
-              border: "1px solid var(--color-surface-300)",
-              borderRadius: "var(--radius-md)",
+              alignItems: "center",
+              gap: 8,
+              padding: "14px 20px",
+              borderBottom: "1px solid var(--color-surface-300)",
+              fontSize: 14,
+              fontWeight: 600,
+              color: "var(--color-text-primary)",
             }}
           >
-            {files.map((f, idx) => (
-              <AttachmentChip
-                key={`${f.name}-${idx}`}
-                file={f}
-                onRemove={() => removeFile(idx)}
-              />
-            ))}
+            <SquarePen size={16} style={{ color: "var(--color-brand-500)" }} />
+            New message
+          </div>
+          <label className="compose-row">
+            <span className="compose-row-label">To</span>
+            <input
+              ref={toRef}
+              className="bare-input"
+              type="email"
+              placeholder="someone@example.com"
+              value={to}
+              onChange={(e) => setTo(e.target.value)}
+            />
+          </label>
+          <label className="compose-row">
+            <span className="compose-row-label">Subject</span>
+            <input
+              className="bare-input"
+              placeholder="What's it about?"
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+            />
+          </label>
+          <label className="compose-row">
+            <span className="compose-row-label">From name</span>
+            <input
+              className="bare-input"
+              placeholder="Optional — the sender name people see, e.g. Rafa"
+              value={fromName}
+              onChange={(e) => setFromName(e.target.value)}
+            />
+          </label>
+          <textarea
+            ref={bodyRef}
+            className="bare-input"
+            placeholder="Write your message…"
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            rows={14}
+            style={{ padding: "16px 20px", minHeight: 280, resize: "vertical", lineHeight: 1.6 }}
+          />
+
+          {/* Attachments — only once at least one file is picked */}
+          {files.length > 0 && (
             <div
               style={{
-                fontSize: 11,
-                color: overCap ? "#ef4444" : "var(--color-text-muted)",
-                alignSelf: "center",
-                marginLeft: 4,
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+                padding: "12px 20px",
+                borderTop: "1px solid var(--color-surface-300)",
               }}
             >
-              {files.length} file{files.length === 1 ? "" : "s"} ·{" "}
-              {formatBytes(totalBytes)}
-              {overCap && " — exceeds limit"}
+              {files.map((f, idx) => (
+                <AttachmentChip key={`${f.name}-${idx}`} file={f} onRemove={() => removeFile(idx)} />
+              ))}
+              <span style={{ fontSize: 11, marginLeft: 4, color: overCap ? "var(--color-accent-red)" : "var(--color-text-muted)" }}>
+                {files.length} file{files.length === 1 ? "" : "s"} · {formatBytes(totalBytes)}
+                {overCap && " — exceeds limit"}
+              </span>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Action row — attach button, signature toggle, send button */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          {/* Footer — attach, result, send */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              padding: "12px 20px",
+              borderTop: "1px solid var(--color-surface-300)",
+            }}
+          >
             <button
               type="button"
               className="btn btn-ghost"
@@ -704,124 +885,98 @@ function ComposeTab({ status, accountId = 0, signatures }) {
                 e.target.value = ""; // allow re-picking same file
               }}
             />
-
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 12,
-                color: "var(--color-text-secondary)",
-                userSelect: "none",
-              }}
-            >
-              Signature
-              <select
-                className="select"
-                value={sigChoice}
-                onChange={(e) => setSigChoice(Number(e.target.value))}
-                style={{ fontSize: 12, maxWidth: 220, padding: "4px 8px" }}
-                title="Pick which signature to append"
-              >
-                <option value={-1}>No signature</option>
-                <option value={0}>Default</option>
-                {templates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          <button
-            type="button"
-            className="btn"
-            onClick={submit}
-            disabled={sending || !to || !subject || !body || overCap}
-            style={{
-              background: "var(--color-brand-500)",
-              color: "white",
-              border: "none",
-              padding: "8px 16px",
-              fontWeight: 500,
-            }}
-          >
-            <Send size={14} />
-            {sending ? "Sending…" : "Send"}
-          </button>
-        </div>
-
-        {result && result.ok && (
-          <span style={{ color: "#10b981", fontSize: 13 }}>
-            ✓ Sent successfully
-            {result.attached_count > 0 && (
-              <>
-                {" "}
-                · {result.attached_count} attachment
-                {result.attached_count === 1 ? "" : "s"}
-              </>
+            <span style={{ fontSize: 11.5, color: "var(--color-text-muted)" }}>
+              or drop files · up to {MAX_FILE_COUNT} files, {formatBytes(MAX_TOTAL_BYTES)}
+            </span>
+            <div style={{ flex: 1 }} />
+            {result?.ok && (
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--color-accent-green)" }}>
+                <ShieldCheck size={14} />
+                Sent
+                {result.attached_count > 0 &&
+                  ` with ${result.attached_count} attachment${result.attached_count === 1 ? "" : "s"}`}
+              </span>
             )}
-          </span>
-        )}
-        {result && !result.ok && (
-          <span style={{ color: "#ef4444", fontSize: 13 }}>
-            ✗ {result.error || "Send failed"}
-          </span>
-        )}
-      </div>
+            {result && !result.ok && (
+              <span style={{ fontSize: 12.5, color: "var(--color-accent-red)", maxWidth: 360 }}>
+                {result.error || "Send failed"}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={submit}
+              disabled={sending || Boolean(missing) || overCap}
+              title={missing || "Send this email"}
+              style={sending || missing || overCap ? { opacity: 0.55, cursor: "not-allowed" } : undefined}
+            >
+              {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
+              {sending ? "Sending…" : "Send"}
+            </button>
+          </div>
+        </section>
 
-      {sigChoice !== -1 && sigPreview && (
-        <div
-          style={{
-            marginTop: 16,
-            padding: 10,
-            background: "var(--color-surface-200)",
-            border: "1px solid var(--color-surface-300)",
-            borderRadius: "var(--radius-md)",
-            fontSize: 11,
-            color: "var(--color-text-muted)",
-          }}
-        >
-          <div
-            style={{
-              fontWeight: 500,
-              marginBottom: 4,
-              color: "var(--color-text-secondary)",
-            }}
-          >
-            Signature preview (auto-appended)
-          </div>
-          <pre
-            style={{
-              fontFamily: "inherit",
-              fontSize: 11,
-              margin: 0,
-              whiteSpace: "pre-wrap",
-              color: "var(--color-text-tertiary)",
-            }}
-          >
-            {sigPreview}
-          </pre>
-          <div style={{ marginTop: 6, fontSize: 10 }}>
-            Manage signatures &amp; templates in the <strong>Status</strong> tab.
-          </div>
+        {/* Side column */}
+        <div style={{ flex: "0 1 320px", minWidth: 280, display: "flex", flexDirection: "column", gap: 16 }}>
+          <Panel icon={Server} title="Sending from">
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--color-text-primary)", wordBreak: "break-all" }}>
+                {status.smtp_email}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--color-text-tertiary)", marginTop: 2 }}>via {status.smtp_host}</div>
+            </div>
+            <p style={{ margin: 0, fontSize: 12, lineHeight: 1.55, color: "var(--color-text-muted)" }}>
+              Switch accounts at the top right. Emails sent here aren't tracked or added to your
+              leads — use Send Mail to email your leads.
+            </p>
+          </Panel>
+
+          <Panel icon={PenLine} title="Signature">
+            <select
+              className="select"
+              value={sigChoice}
+              onChange={(e) => setSigChoice(Number(e.target.value))}
+              title="Pick which signature to append"
+            >
+              <option value={-1}>No signature</option>
+              <option value={0}>Default</option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            {sigChoice !== -1 && sigPreview ? (
+              <pre
+                style={{
+                  margin: 0,
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--color-surface-200)",
+                  border: "1px solid var(--color-surface-300)",
+                  fontFamily: "inherit",
+                  fontSize: 12,
+                  lineHeight: 1.55,
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  color: "var(--color-text-secondary)",
+                }}
+              >
+                {sigPreview}
+              </pre>
+            ) : (
+              <div style={{ fontSize: 12, color: "var(--color-text-muted)" }}>No signature will be added.</div>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={onOpenStatus}
+              style={{ alignSelf: "flex-start", padding: "4px 8px", fontSize: 12 }}
+            >
+              Manage signatures
+            </button>
+          </Panel>
         </div>
-      )}
-
-      <div
-        style={{
-          marginTop: 16,
-          fontSize: 11,
-          color: "var(--color-text-muted)",
-          padding: 10,
-          borderRadius: "var(--radius-md)",
-          background: "var(--color-surface-200)",
-        }}
-      >
-        Sending from <strong>{status.smtp_email}</strong> via {status.smtp_host}
-        . Manual emails aren't tracked or logged in the leads table — use the
-        cold-outreach pipeline for that.
       </div>
     </div>
   );
@@ -833,6 +988,7 @@ export function AccountsManager({
   activeAccountId,
   onAccountsChanged,
   onSelectAccount,
+  variant,
 }) {
   const confirm = useConfirm();
   const [showForm, setShowForm] = useState(false);
@@ -1005,28 +1161,40 @@ export function AccountsManager({
     padding: "8px 10px",
     borderRadius: "var(--radius-sm)",
     border: "1px solid var(--color-surface-300)",
-    background: "var(--color-surface-150)",
+    background: "var(--color-surface-200)",
     color: "var(--color-text-primary)",
     fontSize: 13,
     fontFamily: "var(--font-sans)",
   };
 
+  // variant="card": its own card with a Panel-style header (Mailer Status
+  // tab). Default: bare, for hosts that supply the card (Send Mail SMTP tab).
+  const card = variant === "card";
   return (
-    <div style={{ marginTop: 28 }}>
+    <div className={card ? "glass-card" : undefined} style={card ? undefined : { marginTop: 28 }}>
       <div
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          marginBottom: 10,
+          gap: 8,
+          marginBottom: card ? 14 : 10,
         }}
       >
-        <div style={{ fontSize: 14, color: "var(--color-text-secondary)" }}>
-          Email accounts
-        </div>
+        {card ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 600, color: "var(--color-text-primary)" }}>
+            <Users size={16} style={{ color: "var(--color-brand-500)" }} />
+            Email accounts
+          </div>
+        ) : (
+          <div style={{ fontSize: 14, color: "var(--color-text-secondary)" }}>
+            Email accounts
+          </div>
+        )}
         <button
           type="button"
           className="btn btn-ghost"
+          style={card ? { padding: "4px 10px" } : undefined}
           onClick={() => {
             setShowForm((s) => !s);
             setError(null);
@@ -1189,7 +1357,7 @@ export function AccountsManager({
                     marginTop: 4,
                     padding: 10,
                     borderRadius: "var(--radius-sm)",
-                    background: "var(--color-surface-150)",
+                    background: "var(--color-surface-200)",
                     border: "1px solid var(--color-surface-300)",
                     fontSize: 12,
                   }}
@@ -1242,7 +1410,7 @@ export function AccountsManager({
             marginTop: 12,
             padding: 14,
             borderRadius: "var(--radius-md)",
-            background: "var(--color-surface-150)",
+            background: "var(--color-surface-200)",
             border: "1px solid var(--color-surface-300)",
             display: "flex",
             flexDirection: "column",
@@ -1558,26 +1726,28 @@ function SignatureTemplatesManager({
     padding: "8px 10px",
     borderRadius: "var(--radius-sm)",
     border: "1px solid var(--color-surface-300)",
-    background: "var(--color-surface-150)",
+    background: "var(--color-surface-200)",
     color: "var(--color-text-primary)",
     fontSize: 13,
     fontFamily: "var(--font-sans)",
   };
 
   return (
-    <div style={{ marginTop: 28 }}>
+    <div className="glass-card">
       <div
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          marginBottom: 10,
+          gap: 8,
+          marginBottom: 14,
         }}
       >
-        <div style={{ fontSize: 14, color: "var(--color-text-secondary)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 600, color: "var(--color-text-primary)" }}>
+          <FileText size={16} style={{ color: "var(--color-brand-500)" }} />
           Signature templates
         </div>
-        <button type="button" className="btn btn-ghost" onClick={startNew}>
+        <button type="button" className="btn btn-ghost" onClick={startNew} style={{ padding: "4px 10px" }}>
           <Plus size={14} />
           New template
         </button>
@@ -1593,7 +1763,7 @@ function SignatureTemplatesManager({
           padding: "10px 12px",
           marginBottom: 12,
           borderRadius: "var(--radius-md)",
-          background: "var(--color-surface-150)",
+          background: "var(--color-surface-200)",
           border: "1px solid var(--color-surface-300)",
         }}
       >
@@ -1724,7 +1894,7 @@ function SignatureEditor({
       style={{
         padding: 14,
         borderRadius: "var(--radius-md)",
-        background: "var(--color-surface-150)",
+        background: "var(--color-surface-200)",
         border: "1px solid var(--color-brand-500)",
         display: "flex",
         flexDirection: "column",
@@ -1765,7 +1935,9 @@ function SignatureEditor({
   );
 }
 
-// ----- Status tab (now with signature editor + account management) ---------
+// ----- Status tab (connection, accounts, signature, templates) --------------
+// Two card columns (connection + accounts | signature + templates) so the tab
+// uses the full width; they stack on a narrow window.
 function StatusTab({
   status,
   loading,
@@ -1809,192 +1981,137 @@ function StatusTab({
     setSigSaving(false);
   };
 
+  const column = { display: "flex", flexDirection: "column", gap: 16, minWidth: 0 };
+
   return (
-    <div style={{ maxWidth: 700, overflow: "auto", height: "100%" }}>
+    <div style={{ height: "100%", overflowY: "auto", paddingRight: 4 }}>
       <div
         style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          marginBottom: 16,
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))",
+          gap: 16,
+          alignItems: "start",
         }}
       >
-        <div style={{ fontSize: 14, color: "var(--color-text-secondary)" }}>
-          Live connection check
-        </div>
-        <button
-          type="button"
-          className="btn btn-ghost"
-          onClick={refresh}
-          disabled={loading}
-        >
-          <RefreshCw size={14} />
-          Re-test
-        </button>
-      </div>
-
-      <ProtocolRow
-        label="SMTP (sending)"
-        ok={status?.smtp_ok}
-        error={status?.smtp_error}
-        host={status?.smtp_host}
-        email={status?.smtp_email}
-        loading={loading}
-      />
-      <ProtocolRow
-        label="IMAP (receiving)"
-        ok={status?.imap_ok}
-        error={status?.imap_error}
-        host={status?.imap_host}
-        email={status?.smtp_email}
-        loading={loading}
-      />
-
-      <div
-        style={{
-          marginTop: 24,
-          fontSize: 12,
-          color: "var(--color-text-muted)",
-          padding: 12,
-          borderRadius: "var(--radius-md)",
-          background: "var(--color-surface-200)",
-          border: "1px solid var(--color-surface-300)",
-        }}
-      >
-        <div
-          style={{
-            fontWeight: 500,
-            marginBottom: 4,
-            color: "var(--color-text-secondary)",
-          }}
-        >
-          Where do these credentials come from?
-        </div>
-        Set <code>SMTP_EMAIL</code>, <code>SMTP_PASSWORD</code>,
-        <code> SMTP_HOST</code>, <code>SMTP_PORT</code>, and{" "}
-        <code>SMTP_USE_SSL</code> in your <code>.env</code> file. For Hostinger:
-        host is <code>smtp.hostinger.com</code>, port 465, SSL true. IMAP shares
-        the same login by default. Or add extra accounts below.
-      </div>
-
-      {/* Account management — add / pick / remove sending accounts */}
-      <AccountsManager
-        accounts={accounts}
-        activeAccountId={activeAccountId}
-        onAccountsChanged={onAccountsChanged}
-        onSelectAccount={onSelectAccount}
-      />
-
-      {/* Signature editor */}
-      <div style={{ marginTop: 28 }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: 10,
-          }}
-        >
-          <div
-            style={{
-              fontSize: 14,
-              fontWeight: 600,
-              color: "var(--color-text-primary)",
-            }}
+        <div style={column}>
+          <Panel
+            icon={Wifi}
+            title="Connection"
+            actions={
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={refresh}
+                disabled={loading}
+                style={{ padding: "4px 10px" }}
+              >
+                <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
+                Re-test
+              </button>
+            }
           >
-            Email Signature
-          </div>
-          {sigSavedAt && Date.now() - sigSavedAt < 3000 && (
-            <span style={{ fontSize: 11, color: "#10b981" }}>✓ Saved</span>
-          )}
+            <ProtocolRow
+              label="SMTP (sending)"
+              ok={status?.smtp_ok}
+              error={status?.smtp_error}
+              host={status?.smtp_host}
+              email={status?.smtp_email}
+              loading={loading}
+            />
+            <ProtocolRow
+              label="IMAP (receiving)"
+              ok={status?.imap_ok}
+              error={status?.imap_error}
+              host={status?.imap_host}
+              email={status?.smtp_email}
+              loading={loading}
+            />
+            <p style={{ margin: 0, fontSize: 12, lineHeight: 1.6, color: "var(--color-text-muted)" }}>
+              The Default account comes from <code>SMTP_EMAIL</code>, <code>SMTP_PASSWORD</code>,{" "}
+              <code>SMTP_HOST</code>, <code>SMTP_PORT</code> and <code>SMTP_USE_SSL</code> in{" "}
+              <code>.env</code> (Hostinger: <code>smtp.hostinger.com</code>, port 465, SSL). IMAP uses
+              the same login. Add more accounts below.
+            </p>
+          </Panel>
+
+          {/* Account management — add / pick / remove sending accounts */}
+          <AccountsManager
+            variant="card"
+            accounts={accounts}
+            activeAccountId={activeAccountId}
+            onAccountsChanged={onAccountsChanged}
+            onSelectAccount={onSelectAccount}
+          />
         </div>
 
-        <div
-          style={{
-            fontSize: 12,
-            color: "var(--color-text-tertiary)",
-            marginBottom: 8,
-          }}
-        >
-          Auto-appended to manual emails when "Include signature" is checked on
-          the Compose tab. Plain text only — links work, formatting won't.
-        </div>
-
-        <textarea
-          className="input"
-          value={signature}
-          disabled={!sigLoaded || sigSaving}
-          onChange={(e) => setSignature(e.target.value)}
-          rows={7}
-          placeholder={sigLoaded ? "" : "Loading…"}
-          style={{
-            resize: "vertical",
-            fontFamily: "inherit",
-            fontSize: 12,
-            minHeight: 100,
-            lineHeight: 1.5,
-          }}
-        />
-
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            marginTop: 8,
-          }}
-        >
-          <button
-            type="button"
-            className="btn"
-            onClick={saveSig}
-            disabled={!sigLoaded || sigSaving}
-            style={{
-              background: "var(--color-brand-500)",
-              color: "white",
-              border: "none",
-              padding: "6px 12px",
-              fontWeight: 500,
-              fontSize: 12,
-            }}
+        <div style={column}>
+          <Panel
+            icon={PenLine}
+            title="Email signature"
+            actions={
+              sigSavedAt && Date.now() - sigSavedAt < 3000 ? (
+                <span style={{ fontSize: 12, color: "var(--color-accent-green)" }}>✓ Saved</span>
+              ) : null
+            }
           >
-            {sigSaving ? "Saving…" : "Save Signature"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={sigSaving}
-            onClick={async () => {
-              const confirmed = await confirm({
-                title: "Reset your signature?",
-                message: "Your custom signature is cleared and the built-in default is used again.",
-                confirmLabel: "Reset signature",
-                tone: "warning",
-              });
-              if (!confirmed) return;
-              setSigSaving(true);
-              try {
-                const saved = await setMailerSignature("");
-                setSignature(saved);
-                setSigSavedAt(Date.now());
-              } finally {
-                setSigSaving(false);
-              }
-            }}
-            style={{ fontSize: 12 }}
-          >
-            Reset to default
-          </button>
+            <p style={{ margin: 0, fontSize: 12, lineHeight: 1.55, color: "var(--color-text-tertiary)" }}>
+              The “Default” signature on the Compose tab. Plain text only — links work,
+              formatting won’t.
+            </p>
+            <textarea
+              className="input"
+              value={signature}
+              disabled={!sigLoaded || sigSaving}
+              onChange={(e) => setSignature(e.target.value)}
+              rows={7}
+              placeholder={sigLoaded ? "" : "Loading…"}
+              style={{ resize: "vertical", fontFamily: "inherit", fontSize: 12.5, minHeight: 120, lineHeight: 1.55 }}
+            />
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={saveSig}
+                disabled={!sigLoaded || sigSaving}
+              >
+                {sigSaving ? "Saving…" : "Save signature"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={sigSaving}
+                onClick={async () => {
+                  const confirmed = await confirm({
+                    title: "Reset your signature?",
+                    message: "Your custom signature is cleared and the built-in default is used again.",
+                    confirmLabel: "Reset signature",
+                    tone: "warning",
+                  });
+                  if (!confirmed) return;
+                  setSigSaving(true);
+                  try {
+                    const saved = await setMailerSignature("");
+                    setSignature(saved);
+                    setSigSavedAt(Date.now());
+                  } finally {
+                    setSigSaving(false);
+                  }
+                }}
+              >
+                Reset to default
+              </button>
+            </div>
+          </Panel>
+
+          {/* Signature templates + per-account default */}
+          <SignatureTemplatesManager
+            signatures={signatures}
+            accounts={accounts}
+            activeAccountId={activeAccountId}
+            onSignaturesChanged={onSignaturesChanged}
+          />
         </div>
       </div>
-
-      {/* Signature templates + per-account default */}
-      <SignatureTemplatesManager
-        signatures={signatures}
-        accounts={accounts}
-        activeAccountId={activeAccountId}
-        onSignaturesChanged={onSignaturesChanged}
-      />
     </div>
   );
 }
@@ -2021,19 +2138,19 @@ function ProtocolRow({ label, ok, error, host, email, loading }) {
     );
   }
   return (
-    <div className="glass-card" style={{ padding: 14, marginBottom: 10 }}>
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          marginBottom: 4,
-        }}
-      >
-        <div style={{ fontSize: 13, fontWeight: 600 }}>{label}</div>
+    <div
+      style={{
+        padding: "10px 12px",
+        borderRadius: "var(--radius-md)",
+        background: "var(--color-surface-200)",
+        border: "1px solid var(--color-surface-300)",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ fontSize: 13, fontWeight: 600, color: "var(--color-text-primary)" }}>{label}</div>
         {badge}
       </div>
-      <div style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}>
+      <div style={{ ...ellipsis, fontSize: 12, color: "var(--color-text-tertiary)", marginTop: 2 }}>
         {host || "—"}
         {email ? ` · ${email}` : ""}
       </div>
@@ -2129,6 +2246,17 @@ export default function Mailer() {
   const handleSelectAccount = useCallback((id) => {
     setAccountId(id);
     setActiveMailerAccount(id).catch(() => {});
+  }, []);
+
+  // Reply (Inbox) / Follow up (Sent): open Compose addressed to that person.
+  const [draft, setDraft] = useState(null);
+  const startReply = useCallback((msg) => {
+    const subject = (msg.subject || "").trim();
+    setDraft({
+      to: msg.from_email || "",
+      subject: /^re:/i.test(subject) ? subject : `Re: ${subject}`,
+    });
+    setActiveTab("compose");
   }, []);
 
   const tabs = [
@@ -2232,16 +2360,19 @@ export default function Mailer() {
 
       <div style={{ flex: 1, overflow: "hidden" }}>
         {activeTab === "inbox" && (
-          <MailboxView status={status} accountId={accountId} folder="inbox" />
+          <MailboxView status={status} accountId={accountId} folder="inbox" onReply={startReply} />
         )}
         {activeTab === "sent" && (
-          <MailboxView status={status} accountId={accountId} folder="sent" />
+          <MailboxView status={status} accountId={accountId} folder="sent" onReply={startReply} />
         )}
         {activeTab === "compose" && (
           <ComposeTab
             status={status}
             accountId={accountId}
             signatures={signatures}
+            draft={draft}
+            onDraftUsed={() => setDraft(null)}
+            onOpenStatus={() => setActiveTab("status")}
           />
         )}
         {activeTab === "status" && (

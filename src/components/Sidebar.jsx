@@ -122,11 +122,11 @@ function NavItem({ item, active, collapsed, onClick, running = 0 }) {
 }
 
 // Shown while a search is still scraping, so leaving the live view never
-// makes it look stopped. Click to jump back to it.
+// makes it look stopped. Click to see every run's progress.
 function RunningCard({ runs, onOpen }) {
   const first = runs[0];
   return (
-    <button type="button" className="side-running" onClick={() => onOpen(first.id)}>
+    <button type="button" className="side-running" onClick={onOpen}>
       <span className="side-running-dot animate-pulse-glow" />
       <span className="side-running-text">
         <span className="side-running-title">
@@ -171,7 +171,11 @@ export default function Sidebar() {
     return p.startsWith(path);
   };
 
-  const onLivePipeline = /^\/pipeline\/\d+/.test(location.pathname);
+  // Hide the running card where the same progress is already on screen.
+  const progressOnScreen =
+    /^\/pipeline\/\d+/.test(location.pathname) ||
+    (location.pathname === "/pipeline/new" &&
+      new URLSearchParams(location.search).get("tab") === "running");
 
   return (
     <aside className={`app-sidebar${collapsed ? " is-collapsed" : ""}`}>
@@ -222,8 +226,8 @@ export default function Sidebar() {
 
       {/* --- Footer --- */}
       <div className="side-foot">
-        {!collapsed && runningPipelines.length > 0 && !onLivePipeline && (
-          <RunningCard runs={runningPipelines} onOpen={(id) => navigate(`/pipeline/${id}`)} />
+        {!collapsed && runningPipelines.length > 0 && !progressOnScreen && (
+          <RunningCard runs={runningPipelines} onOpen={() => navigate("/pipeline/new?tab=running")} />
         )}
         <div className="side-foot-row">
           <NavItem

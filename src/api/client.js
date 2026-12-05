@@ -22,20 +22,23 @@ const api = axios.create({
   },
 });
 
-export async function exportLeadsXlsx({ pipelineRunId, status } = {}) {
-  return downloadLeadsExport({ pipelineRunId, status, format: "xlsx" });
+// `columns` = lead-table column ids (src/lib/leadColumns.jsx) so the file
+// matches the table; omitted → the full round-trip column set.
+export async function exportLeadsXlsx({ pipelineRunId, status, columns } = {}) {
+  return downloadLeadsExport({ pipelineRunId, status, columns, format: "xlsx" });
 }
 
 // Same columns as the .xlsx export; UTF-8 CSV that opens cleanly in Excel.
-export async function exportLeadsCsv({ pipelineRunId, status } = {}) {
-  return downloadLeadsExport({ pipelineRunId, status, format: "csv" });
+export async function exportLeadsCsv({ pipelineRunId, status, columns } = {}) {
+  return downloadLeadsExport({ pipelineRunId, status, columns, format: "csv" });
 }
 
-async function downloadLeadsExport({ pipelineRunId, status, format }) {
+async function downloadLeadsExport({ pipelineRunId, status, columns, format }) {
   const params = new URLSearchParams({ format });
   if (pipelineRunId != null)
     params.set("pipeline_run_id", String(pipelineRunId));
   if (status) params.set("status", status);
+  if (columns?.length) params.set("columns", columns.join(","));
   const qs = `?${params.toString()}`;
 
   // axios baseURL doesn't help us here — we need raw fetch for the blob.
@@ -248,6 +251,23 @@ export async function getWeeklyStats() {
 export async function getLeads(params = {}) {
   const { data } = await api.get("/api/leads", { params });
   return data;
+}
+
+/** Business types present in the leads table: [{ value, count }], most common first. */
+export async function getLeadTypes() {
+  try {
+    const { data } = await api.get("/api/leads/types");
+    return data.types || [];
+  } catch {
+    // Backend from before /api/leads/types: fall back to the searched types.
+    const { runs } = await getPipelineRuns();
+    const seen = new Map();
+    for (const r of runs || []) {
+      const value = (r.business_type || "").trim().toLowerCase();
+      if (value && !seen.has(value)) seen.set(value, { value, count: null });
+    }
+    return [...seen.values()];
+  }
 }
 
 /** Get full detail for a single lead */
@@ -740,9 +760,9 @@ export async function getMailerStatus(accountId = 0) {
   return data;
 }
 
-export async function getMailerInbox(limit = 50, accountId = 0) {
+export async function getMailerInbox(limit = 50, accountId = 0, unreadOnly = false) {
   const { data } = await api.get("/api/mailer/inbox", {
-    params: { limit, account_id: accountId },
+    params: { limit, account_id: accountId, ...(unreadOnly ? { unread_only: true } : {}) },
   });
   return data;
 }
