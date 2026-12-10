@@ -160,6 +160,32 @@ async def build_audience_preview(*, template_id: Optional[int] = None, **filters
     }
 
 
+async def build_send_sample(filter_: dict, index: int = 0) -> dict:
+    """One message exactly as the send loop would build it (same rows, same
+    template rendering), for the modal's email preview. ``index`` steps
+    through the sendable list; it is clamped to the last message."""
+    template_id = (filter_ or {}).get("template_id")
+    if template_id:
+        template = await message_templates.get(template_id)
+        items = await _template_items_for_filter(filter_, template) if template else []
+    else:
+        items = await _drafts_for_filter(filter_)
+    sendable = [d for d in items if is_valid_email(d["email"])]
+
+    out: dict[str, Any] = {"total": len(sendable), "index": 0, "item": None}
+    if sendable:
+        index = max(0, min(int(index), len(sendable) - 1))
+        d = sendable[index]
+        out["index"] = index
+        out["item"] = {
+            "to": d["email"].strip(),
+            "business_name": d["business_name"],
+            "subject": d["subject"],
+            "body": d["body"],
+        }
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Job registry — one entry per in-flight bulk-send
 # --------------------------------------------------------------------------- #

@@ -111,6 +111,11 @@ async def delete_search_list(run_id: int):
 async def list_leads(run_id: int):
     """A saved search's leads, each with its latest draft and email status.
 
+    The "draft" may be one whose send failed (draft_status 'failed'): Send
+    reopens it for a retry, but bulk sends only pick real drafts.
+    send_state is 'sent' once any email reached the lead, else 'failed' if
+    a send failed or bounced, else 'not_sent' — Send Mail colours rows by it.
+
     Carries every field the shared lead columns can show (Leads screen's
     Columns choice — src/lib/leadColumns.jsx), not just the send ones.
     """
@@ -123,12 +128,17 @@ async def list_leads(run_id: int):
                l.country, l.business_type, l.whatsapp, l.compliment, l.signals,
                l.signal_score, l.realness_score, l.realness_factors, l.created_at,
                d.id AS draft_id, d.subject AS draft_subject,
+               d.status::text AS draft_status,
                latest.status::text AS status, latest.sent_at,
-               (sr.email IS NOT NULL) AS suppressed
+               (sr.email IS NOT NULL) AS suppressed,
+               EXISTS (SELECT 1 FROM emails e WHERE e.lead_id = l.id
+                         AND e.status IN ('sent', 'opened', 'replied')) AS was_sent,
+               EXISTS (SELECT 1 FROM emails e WHERE e.lead_id = l.id
+                         AND e.status IN ('failed', 'bounced')) AS send_failed
         FROM leads l
         LEFT JOIN LATERAL (
-            SELECT id, subject FROM emails
-            WHERE lead_id = l.id AND status = 'draft'
+            SELECT id, subject, status FROM emails
+            WHERE lead_id = l.id AND status IN ('draft', 'failed')
             ORDER BY created_at DESC LIMIT 1
         ) d ON true
         LEFT JOIN LATERAL (
@@ -149,9 +159,12 @@ async def list_leads(run_id: int):
                     "id", "business_name", "name", "email", "phone", "city", "website",
                     "country", "business_type", "whatsapp", "compliment", "signals",
                     "signal_score", "realness_score", "realness_factors",
-                    "draft_id", "draft_subject", "status", "suppressed",
+                    "draft_id", "draft_subject", "draft_status", "status", "suppressed",
                 )},
                 "email_status": r["status"],
+                "send_state": (
+                    "sent" if r["was_sent"] else "failed" if r["send_failed"] else "not_sent"
+                ),
                 "created_at": _iso(r["created_at"]),
                 "sent_at": _iso(r["sent_at"]),
                 "valid_email": is_valid_email((r["email"] or "").strip()),
@@ -192,7 +205,8 @@ async def send_one(body: SendOneBody):
         )
         if not draft:
             raise HTTPException(status_code=404, detail="Draft not found for this lead.")
-        if draft["status"] != "draft":
+        # A draft whose earlier send failed can be retried.
+        if draft["status"] not in ("draft", "failed"):
             raise HTTPException(status_code=409, detail="That draft was already sent.")
 
     try:
@@ -216,6 +230,7 @@ async def send_one(body: SendOneBody):
         )
     except Exception as e:  # noqa: BLE001
         await send_quota.release_send_slot()  # never delivered — refund the slot
+        await _record_failed_send(body)
         raise HTTPException(status_code=502, detail=f"Send failed: {e}")
 
     # Delivered. A bookkeeping failure past here must not report the send as failed.
@@ -249,6 +264,24 @@ async def send_one(body: SendOneBody):
         return {"ok": True, "to": to, "warning": f"Sent, but not recorded: {e}"}
 
     return {"ok": True, "to": to, "message_id": result.message_id}
+
+
+async def _record_failed_send(body: SendOneBody) -> None:
+    """Mark a failed single send as 'failed', as bulk sends do, keeping the
+    edited text so a retry from Send reopens what the user wrote."""
+    try:
+        if body.email_id is not None:
+            await execute(
+                "UPDATE emails SET subject = $1, body = $2, status = 'failed' WHERE id = $3",
+                body.subject.strip(), body.body, body.email_id,
+            )
+        else:
+            await execute(
+                "INSERT INTO emails (lead_id, subject, body, status) VALUES ($1, $2, $3, 'failed')",
+                body.lead_id, body.subject.strip(), body.body,
+            )
+    except Exception as e:  # noqa: BLE001
+        log.warning("[send-mail] could not record failed send for lead %s: %s", body.lead_id, e)
 
 
 # --------------------------------------------------------------------------- #

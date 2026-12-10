@@ -1262,6 +1262,29 @@ button, a, input, select, textarea,
   z-index: 2;
 }
 
+/* Send Mail rows: light green once the email went out, light red if the
+   send failed or bounced. Mixed with the card surface (not transparent) so
+   the pinned action cell still covers what scrolls under it. */
+.data-table tr.row-sent td {
+  background: color-mix(in srgb, var(--color-accent-green) 9%, var(--color-surface-150));
+}
+.data-table tr.row-sent:hover td {
+  background: color-mix(in srgb, var(--color-accent-green) 15%, var(--color-surface-150));
+}
+.data-table tr.row-sent td:first-child {
+  box-shadow: inset 3px 0 0 var(--color-accent-green);
+}
+
+.data-table tr.row-failed td {
+  background: color-mix(in srgb, var(--color-accent-red) 8%, var(--color-surface-150));
+}
+.data-table tr.row-failed:hover td {
+  background: color-mix(in srgb, var(--color-accent-red) 14%, var(--color-surface-150));
+}
+.data-table tr.row-failed td:first-child {
+  box-shadow: inset 3px 0 0 var(--color-accent-red);
+}
+
 
 /* ==============================================
    ANIMATIONS

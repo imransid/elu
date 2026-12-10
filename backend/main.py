@@ -1541,6 +1541,24 @@ async def bulk_send_preview(body: BulkSendFilter):
     return await bulk_status_sender.build_audience_preview(**body.model_dump())
 
 
+class BulkSendSampleBody(BaseModel):
+    filter: BulkSendFilter = Field(default_factory=BulkSendFilter)
+    index: int = 0
+    account_id: int = 0
+
+
+@app.post("/api/bulk-send/sample")
+async def bulk_send_sample(body: BulkSendSampleBody):
+    """One message as it will go out, plus the sending address, so the modal
+    can preview the email (From / To / Subject / body) before Start."""
+    sample = await bulk_status_sender.build_send_sample(body.filter.model_dump(), body.index)
+    try:
+        from_email = (await email_accounts.resolve_smtp_cfg(body.account_id))["email"]
+    except (sender_worker.SenderNotConfigured, ValueError):
+        from_email = ""
+    return {**sample, "from_email": from_email}
+
+
 @app.post("/api/bulk-send/start")
 async def bulk_send_start(body: BulkSendStartBody):
     """Spawn a status-aware bulk send. Returns the job_id immediately."""

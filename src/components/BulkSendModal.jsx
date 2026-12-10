@@ -5,6 +5,8 @@
  * dashboard. Three phases:
  *
  *   1. PRE-SEND
+ *      • Email (To / From / Message / Subject / body, laid out like the
+ *        single-send dialog, stepping through the messages that will go out)
  *      • Audience breakdown (matching / ready / skip)
  *      • Tracking pipeline diagnostic (SMTP / pixel / IMAP)
  *      • Throttle + tracking config
@@ -26,6 +28,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Loader2,
   Mail,
   Send,
@@ -37,14 +41,19 @@ import {
   RefreshCw,
 } from "lucide-react";
 import {
+  accountLabel,
   bulkSendCancel,
   bulkSendPreview,
   bulkSendProgress,
+  bulkSendSample,
   bulkSendStart,
   getTrackingDiagnostic,
+  listMailerAccounts,
   listMessageTemplates,
   repairTracking,
 } from "../api/client.js";
+import { looksLikeHtml } from "../lib/emailHtml.js";
+import EmailBody from "./EmailBody.jsx";
 
 const STATUS_LABEL = {
   "": "All Status",
@@ -100,9 +109,13 @@ export default function BulkSendModal({
   onClose,
   filter,
   onJobComplete,
-  accountId = 0, // sending account (0 = .env Default)
+  accountId: defaultAccountId = 0, // sending account (0 = .env Default)
   title, // optional audience name, e.g. a saved search list
 }) {
+  // From account — preset by the caller, changeable here like single send.
+  const [accounts, setAccounts] = useState([]);
+  const [accountId, setAccountId] = useState(defaultAccountId);
+
   // ----- pre-send state -----
   const [preview, setPreview] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -116,7 +129,6 @@ export default function BulkSendModal({
   const [dailyCap, setDailyCap] = useState(500);
   const [trackOpen, setTrackOpen] = useState(true);
   const [trackReply, setTrackReply] = useState(true);
-  const [fromName, setFromName] = useState("Alex");
 
   // Message source: 0 = each lead's own draft, else a saved template id.
   const [templates, setTemplates] = useState([]);
@@ -125,6 +137,15 @@ export default function BulkSendModal({
     () => (templateId ? { ...filter, template_id: templateId } : filter),
     [filter, templateId],
   );
+
+  // Email preview: one message exactly as it will go out, stepped by index.
+  const [sample, setSample] = useState(null);
+  const [sampleIndex, setSampleIndex] = useState(0);
+  const [sampleLoading, setSampleLoading] = useState(false);
+  const pickTemplate = (id) => {
+    setTemplateId(id);
+    setSampleIndex(0);
+  };
 
   // ----- send phase state -----
   // phase: "pre" | "sending" | "done"
@@ -182,10 +203,19 @@ export default function BulkSendModal({
     setLogLines([]);
     lastSeqRef.current = 0;
     setTemplateId(0);
+    setSampleIndex(0);
+    setAccountId(defaultAccountId);
     listMessageTemplates()
       .then((data) => setTemplates(data.templates || []))
       .catch(() => setTemplates([]));
-    loadDiag();
+    listMailerAccounts()
+      .then((data) => setAccounts(data.accounts || []))
+      .catch(() => setAccounts([]));
+  }, [open, defaultAccountId]);
+
+  // Its own effect so changing the From account re-probes without resetting.
+  useEffect(() => {
+    if (open) loadDiag();
   }, [open, loadDiag]);
 
   // Separate from the reset above so switching the message source only
@@ -193,6 +223,19 @@ export default function BulkSendModal({
   useEffect(() => {
     if (open) loadPreview();
   }, [open, loadPreview]);
+
+  useEffect(() => {
+    if (!open) return;
+    let stale = false;
+    setSampleLoading(true);
+    bulkSendSample(sendFilter, sampleIndex, accountId)
+      .then((data) => !stale && setSample(data))
+      .catch(() => !stale && setSample(null))
+      .finally(() => !stale && setSampleLoading(false));
+    return () => {
+      stale = true;
+    };
+  }, [open, sendFilter, sampleIndex, accountId]);
 
   /* -- polling loop while sending -- */
   useEffect(() => {
@@ -254,7 +297,6 @@ export default function BulkSendModal({
         dailyCap,
         trackOpen,
         trackReply,
-        fromName,
         accountId,
       });
       setJobId(job_id);
@@ -336,7 +378,11 @@ export default function BulkSendModal({
               audienceLabel={audienceLabel}
               templates={templates}
               templateId={templateId}
-              setTemplateId={setTemplateId}
+              setTemplateId={pickTemplate}
+              sample={sample}
+              sampleIndex={sampleIndex}
+              setSampleIndex={setSampleIndex}
+              sampleLoading={sampleLoading}
               preview={preview}
               previewLoading={previewLoading}
               previewErr={previewErr}
@@ -349,8 +395,9 @@ export default function BulkSendModal({
               setRatePerMin={setRatePerMin}
               dailyCap={dailyCap}
               setDailyCap={setDailyCap}
-              fromName={fromName}
-              setFromName={setFromName}
+              accounts={accounts}
+              accountId={accountId}
+              setAccountId={setAccountId}
               trackOpen={trackOpen}
               setTrackOpen={setTrackOpen}
               trackReply={trackReply}
@@ -448,6 +495,10 @@ function BulkPreSend({
   templates,
   templateId,
   setTemplateId,
+  sample,
+  sampleIndex,
+  setSampleIndex,
+  sampleLoading,
   preview,
   previewLoading,
   previewErr,
@@ -460,42 +511,135 @@ function BulkPreSend({
   setRatePerMin,
   dailyCap,
   setDailyCap,
-  fromName,
-  setFromName,
+  accounts,
+  accountId,
+  setAccountId,
   trackOpen,
   setTrackOpen,
   trackReply,
   setTrackReply,
 }) {
   const template = templates.find((t) => t.id === templateId);
+  const total = sample?.total || 0;
+  const item = sample?.item;
+  const step = (d) =>
+    setSampleIndex((i) => Math.max(0, Math.min(i + d, total - 1)));
 
   return (
     <>
-      {/* MESSAGE SOURCE */}
-      <Section title="Message">
-        <div className="bsm-message">
-          <select
-            className="select"
-            value={templateId}
-            onChange={(e) => setTemplateId(Number(e.target.value))}
-          >
-            <option value={0}>Each lead's own draft</option>
-            {templates.map((t) => (
-              <option key={t.id} value={t.id}>
-                Template: {t.name}
-              </option>
-            ))}
-          </select>
-          <div className="bsm-message-hint">
-            {template ? (
-              <>
-                Subject: <b>{template.subject}</b> · placeholders are filled per
-                lead, and leads you've already emailed are skipped.
-              </>
-            ) : templates.length ? (
-              "Sends the draft written for each lead. Pick a template to send the same message to everyone."
+      {/* EMAIL — laid out like the single-send dialog, read-only, stepping
+          through the actual messages that will go out. */}
+      <Section
+        title="Email"
+        right={
+          total > 0 && (
+            <div className="bsm-pager">
+              {sampleLoading && <Loader2 size={11} className="bsm-spin" />}
+              <button
+                className="bsm-pill-btn bsm-pager-btn"
+                onClick={() => step(-1)}
+                disabled={sampleIndex <= 0}
+                aria-label="Previous email"
+              >
+                <ChevronLeft size={12} />
+              </button>
+              <span className="bsm-pager-count">
+                Email {Math.min(sampleIndex, total - 1) + 1} of {total}
+              </span>
+              <button
+                className="bsm-pill-btn bsm-pager-btn"
+                onClick={() => step(1)}
+                disabled={sampleIndex >= total - 1}
+                aria-label="Next email"
+              >
+                <ChevronRight size={12} />
+              </button>
+            </div>
+          )
+        }
+      >
+        <div className="bsm-compose">
+          <div className="bsm-compose-pair">
+            <div>
+              <div className="bsm-flabel">To</div>
+              <input
+                className="input"
+                value={item?.to || ""}
+                readOnly
+                placeholder={sample ? "No recipient" : "Loading…"}
+              />
+            </div>
+            <div>
+              <div className="bsm-flabel">From</div>
+              {accounts.length ? (
+                <select
+                  className="select"
+                  value={accountId}
+                  onChange={(e) => setAccountId(Number(e.target.value))}
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id} disabled={!a.configured}>
+                      {accountLabel(a)}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input className="input" value={sample?.from_email || ""} readOnly />
+              )}
+            </div>
+          </div>
+          <div>
+            <div className="bsm-flabel">Message</div>
+            <select
+              className="select"
+              value={templateId}
+              onChange={(e) => setTemplateId(Number(e.target.value))}
+            >
+              <option value={0}>Each lead's own draft</option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  Template: {t.name}
+                </option>
+              ))}
+            </select>
+            <div className="bsm-message-hint">
+              {template
+                ? "Placeholders are filled in for each lead, and leads you've already emailed are skipped."
+                : templates.length
+                  ? "Sends the draft written for each lead. Pick a template to send the same message to everyone."
+                  : "Sends the draft written for each lead. Create templates on the Send Mail → Templates tab."}
+            </div>
+          </div>
+          <div>
+            <div className="bsm-flabel">Subject</div>
+            <input
+              className="input"
+              value={item?.subject || ""}
+              readOnly
+              placeholder={sample ? "" : "Loading…"}
+            />
+          </div>
+          <div>
+            <div className="bsm-flabel">Message</div>
+            {!sample ? (
+              <div className="input bsm-compose-empty">
+                {sampleLoading ? <Loader2 size={13} className="bsm-spin" /> : null}
+                {sampleLoading ? "Loading email…" : "Preview unavailable."}
+              </div>
+            ) : !item ? (
+              <div className="input bsm-compose-empty">
+                Nothing in this list is ready to send, so there's no email to show.
+              </div>
+            ) : looksLikeHtml(item.body) ? (
+              <EmailBody body={item.body} style={{ maxHeight: 320, overflowY: "auto" }} />
             ) : (
-              "Sends the draft written for each lead. Create templates on the Send Mail → Templates tab."
+              <textarea
+                className="input"
+                value={item.body}
+                readOnly
+                rows={10}
+                style={{ resize: "vertical", lineHeight: 1.55 }}
+              />
             )}
           </div>
         </div>
@@ -608,12 +752,6 @@ function BulkPreSend({
             type="number"
             min={1}
             max={5000}
-          />
-          <ConfigField
-            label="From Name"
-            value={fromName}
-            onChange={setFromName}
-            type="text"
           />
           <ConfigToggle
             label="Track Opens"
@@ -835,13 +973,14 @@ function DiagBanner({ status, loading }) {
 
 function ProbeRow({ probe, loading }) {
   const nm = PROBE_LABEL[probe.name] || probe.name;
-  const cls = !probe.ok ? "err" : probe.warn ? "warn" : "ok";
-  const icon = !probe.ok ? (
-    <XCircle size={11} />
-  ) : probe.warn ? (
+  // A warning (works, but limited — e.g. a local-only pixel) is amber, not red.
+  const cls = probe.warn ? "warn" : probe.ok ? "ok" : "err";
+  const icon = probe.warn ? (
     <AlertTriangle size={11} />
-  ) : (
+  ) : probe.ok ? (
     <CheckCircle2 size={11} />
+  ) : (
+    <XCircle size={11} />
   );
   return (
     <div className={`bsm-probe bsm-probe-${cls}`}>
@@ -1008,9 +1147,24 @@ function BulkSendStyles() {
         font-size: 14px; font-family: inherit;
       }
       .bsm-field-unit { font-size: 11px; color: var(--color-text-tertiary); white-space: nowrap; }
-      .bsm-message { display: flex; flex-direction: column; gap: 8px; }
-      .bsm-message-hint { font-size: 11.5px; color: var(--color-text-tertiary); line-height: 1.5; }
-      .bsm-message-hint b { color: var(--color-text-secondary); font-weight: 600; }
+      .bsm-message-hint { font-size: 11.5px; color: var(--color-text-tertiary); line-height: 1.5; margin-top: 6px; }
+
+      .bsm-pager { display: flex; align-items: center; gap: 6px; color: var(--color-text-tertiary); }
+      .bsm-pager-btn { padding: 4px 6px; }
+      .bsm-pager-btn:disabled { opacity: 0.4; cursor: default; }
+      .bsm-pager-count { font-size: 11px; font-weight: 600; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+
+      /* Email fields — same look as the single-send dialog (SendMail.jsx). */
+      .bsm-compose { display: flex; flex-direction: column; gap: 14px; }
+      .bsm-compose-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      .bsm-flabel {
+        font-size: 11px; font-weight: 600; letter-spacing: 0.5px; text-transform: uppercase;
+        color: var(--color-text-tertiary); margin-bottom: 6px;
+      }
+      .bsm-compose-empty {
+        display: flex; align-items: center; justify-content: center; gap: 8px;
+        min-height: 120px; color: var(--color-text-tertiary); text-align: center;
+      }
 
       .bsm-toggle {
         display: flex; align-items: center; gap: 12px;

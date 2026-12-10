@@ -226,7 +226,7 @@ async def run_full_diagnostic(account_id: int = 0) -> dict[str, Any]:
         status = "down"
     elif visibility_failures >= 2 and not account_id:
         status = "down"
-    elif visibility_failures == 1:
+    elif visibility_failures:
         status = "degraded"
     else:
         status = "healthy"

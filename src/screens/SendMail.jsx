@@ -34,6 +34,7 @@ import {
   getLeadDetail,
   getSendMailListLeads,
   getSendMailLists,
+  accountLabel,
   listMailerAccounts,
   listMessageTemplates,
   renderMessageTemplate,
@@ -58,9 +59,6 @@ const CONTACTED = new Set(["sent", "opened", "replied"]);
 
 const errorText = (err) => err?.response?.data?.detail || err?.message || "Something went wrong.";
 
-const accountLabel = (a) =>
-  `${a.label === a.email ? a.email : `${a.label} · ${a.email}`}${a.is_env ? " (Default)" : ""}`;
-
 // Long geocoded locations ("Sirajganj, Sirajganj Sadar Upazila, …, Bangladesh")
 // show their first part; the full text stays in a tooltip.
 const shortPlace = (location) => (location || "").split(",")[0].trim();
@@ -83,8 +81,21 @@ function formatDate(iso, withTime = false) {
 }
 
 // A lead can go out in a bulk send when it has a valid address, a draft,
-// and hasn't unsubscribed.
-const isBulkSendable = (lead) => lead.valid_email && !lead.suppressed && lead.draft_id;
+// and hasn't unsubscribed. A draft whose send failed is retried from its
+// row's Send button only — bulk sends skip it.
+const isBulkSendable = (lead) =>
+  lead.valid_email && !lead.suppressed && lead.draft_id && lead.draft_status === "draft";
+
+// "Mail sent" filter. send_state comes from the backend: sent once any email
+// reached the lead, failed if a send failed or bounced, else not_sent.
+const SEND_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "not_sent", label: "Not sent" },
+  { id: "sent", label: "Sent" },
+  { id: "failed", label: "Failed" },
+];
+
+const ROW_CLASS = { sent: "row-sent", failed: "row-failed" };
 
 export default function SendMail() {
   const navigate = useNavigate();
@@ -241,6 +252,7 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
   const [leadsLoading, setLeadsLoading] = useState(false);
   const [query, setQuery] = useState("");
   const [showAll, setShowAll] = useState(false);
+  const [sendFilter, setSendFilter] = useState("all");
   const [checked, setChecked] = useState(() => new Set());
   const columns = useLeadColumns();
 
@@ -343,14 +355,30 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
 
   const list = lists?.find((l) => l.id === selectedId) || null;
 
+  // Leads the "without email" checkbox lets through; the send filter counts
+  // are taken from these so they match what each option would show.
+  const listedLeads = useMemo(() => leads.filter((l) => showAll || l.valid_email), [leads, showAll]);
+
+  const sendCounts = useMemo(() => {
+    const counts = { all: listedLeads.length, not_sent: 0, sent: 0, failed: 0 };
+    listedLeads.forEach((l) => (counts[l.send_state] += 1));
+    return counts;
+  }, [listedLeads]);
+
   const visibleLeads = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return leads.filter((l) => {
-      if (!showAll && !l.valid_email) return false;
+    return listedLeads.filter((l) => {
+      if (sendFilter !== "all" && l.send_state !== sendFilter) return false;
       if (!q) return true;
       return [l.business_name, l.email, l.phone, l.name, l.draft_subject].some((v) => v?.toLowerCase().includes(q));
     });
-  }, [leads, query, showAll]);
+  }, [listedLeads, query, sendFilter]);
+
+  const emptyText = query
+    ? "No leads match your search."
+    : sendFilter !== "all"
+      ? `No ${SEND_FILTERS.find((f) => f.id === sendFilter).label.toLowerCase()} leads in this list.`
+      : "No leads with an email address in this list.";
 
   const visibleSendable = visibleLeads.filter(isBulkSendable);
   const allVisibleChecked = visibleSendable.length > 0 && visibleSendable.every((l) => checked.has(l.id));
@@ -492,6 +520,20 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
                     style={{ paddingLeft: 32 }}
                   />
                 </div>
+                <select
+                  className="select"
+                  style={{ width: 150 }}
+                  value={sendFilter}
+                  onChange={(e) => setSendFilter(e.target.value)}
+                  aria-label="Mail sent"
+                  title="Filter by whether the email was sent"
+                >
+                  {SEND_FILTERS.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.id === "all" ? "All mail" : f.label} ({sendCounts[f.id]})
+                    </option>
+                  ))}
+                </select>
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--color-text-secondary)", cursor: "pointer", whiteSpace: "nowrap" }}>
                   <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
                   Show leads without email
@@ -506,7 +548,7 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
               {leadsLoading ? (
                 <CenterNote icon={<Loader2 size={16} className="animate-pulse-glow" />} text="Loading leads…" />
               ) : visibleLeads.length === 0 ? (
-                <CenterNote text={query ? "No leads match your search." : "No leads with an email address in this list."} />
+                <CenterNote text={emptyText} />
               ) : (
                 <table className="data-table">
                   <thead>
@@ -572,6 +614,7 @@ function ListsTab({ accounts, accountId, hasSender, onOpenSmtp, onNewSearch }) {
             setToast({ ok: true, text: `Sent to ${to}` });
             refresh();
           }}
+          onFailed={refresh}
         />
       )}
 
@@ -697,7 +740,7 @@ function LeadRow({ lead, columns, checked, onToggle, canSend, onSend }) {
   const sendable = isBulkSendable(lead);
 
   return (
-    <tr style={{ cursor: "default" }}>
+    <tr className={ROW_CLASS[lead.send_state]} style={{ cursor: "default" }}>
       <td>
         <input type="checkbox" aria-label={`Select ${lead.business_name}`} checked={checked} disabled={!sendable} onChange={onToggle} />
       </td>
@@ -744,7 +787,7 @@ function CenterNote({ icon, text }) {
 /* ==========================================================================
    Single send — review / edit the lead's draft, then send it now
    ========================================================================== */
-function SingleSendDialog({ lead, accounts, defaultAccountId, onClose, onSent }) {
+function SingleSendDialog({ lead, accounts, defaultAccountId, onClose, onSent, onFailed }) {
   const [accountId, setAccountId] = useState(defaultAccountId);
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -820,6 +863,7 @@ function SingleSendDialog({ lead, accounts, defaultAccountId, onClose, onSent })
     } catch (err) {
       setError(errorText(err));
       setSending(false);
+      onFailed(); // a failed send is recorded — its row turns red behind the dialog
     }
   };
 

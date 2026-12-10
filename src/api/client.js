@@ -947,6 +947,10 @@ export async function listMailerAccounts() {
   return data;
 }
 
+// "Label · email" for a From picker (single and bulk send).
+export const accountLabel = (a) =>
+  `${a.label === a.email ? a.email : `${a.label} · ${a.email}`}${a.is_env ? " (Default)" : ""}`;
+
 // Verify SMTP+IMAP login for credentials WITHOUT saving. Returns the same
 // shape as the status endpoint ({ smtp_ok, imap_ok, smtp_error, ... }).
 export async function testMailerAccount(account) {
@@ -1061,13 +1065,23 @@ export async function bulkSendPreview(filter = {}) {
   return data;
 }
 
+// One message exactly as the bulk send will build it, for the modal preview.
+export async function bulkSendSample(filter = {}, index = 0, accountId = 0) {
+  const { data } = await api.post("/api/bulk-send/sample", {
+    filter,
+    index,
+    account_id: accountId,
+  });
+  return data; // { total, index, item: {to, business_name, subject, body} | null, from_email }
+}
+
 export async function bulkSendStart({
   filter = {},
   ratePerMin = 30,
   dailyCap = null,
   trackOpen = true,
   trackReply = true,
-  fromName = "Alex",
+  fromName = null, // null → backend default (COMPANY_SENDER_NAME), as single send does
   accountId = 0,
 } = {}) {
   const { data } = await api.post("/api/bulk-send/start", {
