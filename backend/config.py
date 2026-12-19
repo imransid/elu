@@ -1,21 +1,4 @@
-"""
-EluInstnt — Company identity & outreach config
-===============================================
-Single source of truth for the branding/identity values we surface in
-outbound emails. Everything the email writer needs about "who we are"
-lives here so the whole app can be rebranded by editing .env (plus the
-shipped-projects list below) — no worker, prompt, or template has
-hardcoded names or URLs.
 
-Values come from environment variables, loaded once at import time via
-`python-dotenv`. Every module that needs them just does:
-
-    from config import COMPANY_NAME, COMPANY_WEBSITE, ...
-
-Fallback defaults are provided for dev convenience (so unit tests and a
-fresh checkout with no .env still produce coherent drafts) but in
-production the .env values always win.
-"""
 
 from __future__ import annotations
 
