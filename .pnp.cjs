@@ -47,6 +47,7 @@ const RAW_RUNTIME_STATE =
           ["react-router-dom", "virtual:7c6c6cb3f7a08825ff3f1828eea4b16a3eedf113da8e93f356e58df4c9dc3ae0f932f005a2143f16234dca818546b0122acc98b1dd18ee1bdb029caa9b50483d#npm:7.15.1"],\
           ["recharts", "virtual:7c6c6cb3f7a08825ff3f1828eea4b16a3eedf113da8e93f356e58df4c9dc3ae0f932f005a2143f16234dca818546b0122acc98b1dd18ee1bdb029caa9b50483d#npm:2.15.4"],\
           ["tailwindcss", "npm:4.3.0"],\
+          ["three", "npm:0.188.0"],\
           ["vite", "virtual:7c6c6cb3f7a08825ff3f1828eea4b16a3eedf113da8e93f356e58df4c9dc3ae0f932f005a2143f16234dca818546b0122acc98b1dd18ee1bdb029caa9b50483d#npm:7.3.3"],\
           ["wait-on", "npm:8.0.5"]\
         ],\
@@ -2900,6 +2901,7 @@ const RAW_RUNTIME_STATE =
           ["react-router-dom", "virtual:7c6c6cb3f7a08825ff3f1828eea4b16a3eedf113da8e93f356e58df4c9dc3ae0f932f005a2143f16234dca818546b0122acc98b1dd18ee1bdb029caa9b50483d#npm:7.15.1"],\
           ["recharts", "virtual:7c6c6cb3f7a08825ff3f1828eea4b16a3eedf113da8e93f356e58df4c9dc3ae0f932f005a2143f16234dca818546b0122acc98b1dd18ee1bdb029caa9b50483d#npm:2.15.4"],\
           ["tailwindcss", "npm:4.3.0"],\
+          ["three", "npm:0.188.0"],\
           ["vite", "virtual:7c6c6cb3f7a08825ff3f1828eea4b16a3eedf113da8e93f356e58df4c9dc3ae0f932f005a2143f16234dca818546b0122acc98b1dd18ee1bdb029caa9b50483d#npm:7.3.3"],\
           ["wait-on", "npm:8.0.5"]\
         ],\
@@ -5632,6 +5634,15 @@ const RAW_RUNTIME_STATE =
           ["async-exit-hook", "npm:2.0.1"],\
           ["fs-extra", "npm:10.1.0"],\
           ["temp-file", "npm:3.4.0"]\
+        ],\
+        "linkType": "HARD"\
+      }]\
+    ]],\
+    ["three", [\
+      ["npm:0.188.0", {\
+        "packageLocation": "../../../AppData/Local/Yarn/Berry/cache/three-npm-0.188.0-1e90ba0095-10c0.zip/node_modules/three/",\
+        "packageDependencies": [\
+          ["three", "npm:0.188.0"]\
         ],\
         "linkType": "HARD"\
       }]\

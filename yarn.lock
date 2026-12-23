@@ -2403,6 +2403,7 @@ __metadata:
     react-router-dom: "npm:^7.5.0"
     recharts: "npm:^2.15.0"
     tailwindcss: "npm:^4.1.4"
+    three: "npm:^0.188.0"
     vite: "npm:^7.0.4"
     wait-on: "npm:^8.0.0"
   languageName: unknown
@@ -4882,6 +4883,13 @@ __metadata:
     async-exit-hook: "npm:^2.0.1"
     fs-extra: "npm:^10.0.0"
   checksum: 10c0/70e441909097346a930ae02278df9b0133cd02dddf0b49e5ddaade735fef1410a50a448a2a812106f97c045294c99cc19f26943eb88f1d728d41fbc445a40298
+  languageName: node
+  linkType: hard
+
+"three@npm:^0.188.0":
+  version: 0.188.0
+  resolution: "three@npm:0.188.0"
+  checksum: 10c0/a0ef2e7eb06e086d131eb6ba0a4e18f88c4dca6edb2f8a5ffeb599b5905af8ba40a13d0697fba830476adc62347545c5c763369400fc84563710a56f5fffb77a
   languageName: node
   linkType: hard
 

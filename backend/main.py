@@ -63,6 +63,7 @@ from routers import deliverability as deliverability_router
 from routers import fima as fima_router
 from routers import send_mail as send_mail_router
 from routers import ai_settings as ai_settings_router
+from routers import auth as auth_router
 from workers import ai_core
 from workers.ai_core import AIError
 import security  # noqa: E402 — secret masking/encryption for settings
@@ -128,6 +129,8 @@ async def lifespan(app: FastAPI):
                 )
             except Exception as e:  # noqa: BLE001
                 print(f"[EluInstnt] Could not close interrupted pipelines: {e}")
+        # Sign-in: create the admin account on first run (never overwrites it).
+        await auth_router.seed_admin()
         # Encrypt any API keys still stored as plaintext (one-time, idempotent).
         import security
         await security.migrate_plaintext_secrets()
@@ -241,6 +244,7 @@ app.include_router(deliverability_router.router)
 app.include_router(fima_router.router)
 app.include_router(send_mail_router.router)
 app.include_router(ai_settings_router.router)
+app.include_router(auth_router.router)
 
 
 # ==============================================

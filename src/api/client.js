@@ -214,6 +214,30 @@ export async function checkHealth() {
   return data;
 }
 
+// ==============================================
+// AUTH (sign-in for the dashboard — backend/routers/auth.py)
+// ==============================================
+
+/** Send (or stop sending) the session token on every request. */
+export function setAuthToken(token) {
+  if (token) api.defaults.headers.common.Authorization = `Bearer ${token}`;
+  else delete api.defaults.headers.common.Authorization;
+}
+
+export async function loginRequest(email, password, remember) {
+  const { data } = await api.post("/api/auth/login", { email, password, remember });
+  return data; // { token, user: { id, email, name, role } }
+}
+
+export async function getCurrentUser() {
+  const { data } = await api.get("/api/auth/me");
+  return data.user;
+}
+
+export async function logoutRequest() {
+  await api.post("/api/auth/logout");
+}
+
 /** Test database connection */
 export async function testDatabase() {
   const { data } = await api.get("/db-test");

@@ -1216,6 +1216,35 @@ W: https://jumatechs.com/$sig$
         )
         """,
     ),
+    # --- Sign-in (routers/auth.py). The admin account is seeded on startup. ---
+    (
+        "users",
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id             SERIAL PRIMARY KEY,
+            email          VARCHAR(255) UNIQUE NOT NULL,
+            password_hash  TEXT NOT NULL,
+            name           VARCHAR(120),
+            role           VARCHAR(20) NOT NULL DEFAULT 'user',
+            is_active      BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_login_at  TIMESTAMP
+        )
+        """,
+    ),
+    (
+        "user_sessions",
+        """
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id            SERIAL PRIMARY KEY,
+            user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash    CHAR(64) UNIQUE NOT NULL,
+            created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_seen_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at    TIMESTAMP NOT NULL
+        )
+        """,
+    ),
 ]
 
 

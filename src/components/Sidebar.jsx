@@ -6,6 +6,7 @@
  * - Navigation grouped into Lead generation / Outreach / AI tools
  * - Brand-tinted active state with a sliding highlight
  * - A "search running" card that jumps back to a live pipeline
+ * - The signed-in account with a sign-out button
  * - Footer with settings + collapse to an icon-only rail (remembered)
  *
  * Styles live in globals.css (.side-*).
@@ -30,9 +31,11 @@ import {
   Megaphone,
   Mic,
   Palette,
+  LogOut,
 } from "lucide-react";
 import ThemeToggle from "./ThemeToggle.jsx";
 import { useRunningPipelines } from "../lib/useRunningPipelines.js";
+import { useAuth } from "../lib/auth.jsx";
 
 // Shortcuts are Electron CommandOrControl accelerators (electron/main.js).
 const IS_MAC = /mac/i.test(navigator.platform || navigator.userAgent);
@@ -88,6 +91,13 @@ function readCollapsed() {
 }
 
 const capitalize = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
+const initials = (user) =>
+  (user?.name || user?.email || "?")
+    .split(/[\s@._-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0].toUpperCase())
+    .join("");
 const shortPlace = (location) => (location || "").split(",")[0].trim();
 
 function NavItem({ item, active, collapsed, onClick, running = 0 }) {
@@ -121,6 +131,29 @@ function NavItem({ item, active, collapsed, onClick, running = 0 }) {
   );
 }
 
+// Signed-in account + sign out. Collapsed rail: just the sign-out button.
+function UserRow({ user, collapsed, onSignOut }) {
+  const label = `Sign out${user?.email ? ` (${user.email})` : ""}`;
+  return (
+    <div className="side-user">
+      {!collapsed && (
+        <>
+          <span className="side-avatar" aria-hidden="true">
+            {initials(user)}
+          </span>
+          <span className="side-user-text">
+            <span className="side-user-name">{user?.name || "Signed in"}</span>
+            <span className="side-user-email">{user?.email}</span>
+          </span>
+        </>
+      )}
+      <button type="button" className="icon-btn" onClick={onSignOut} aria-label={label} title={label}>
+        <LogOut size={14} />
+      </button>
+    </div>
+  );
+}
+
 // Shown while a search is still scraping, so leaving the live view never
 // makes it look stopped. Click to see every run's progress.
 function RunningCard({ runs, onOpen }) {
@@ -148,6 +181,8 @@ export default function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const runningPipelines = useRunningPipelines();
+  // Signing out flips the session to anonymous; RequireAuth then shows /login.
+  const { user, logout } = useAuth();
   const [collapsed, setCollapsed] = useState(readCollapsed);
 
   useEffect(() => {
@@ -163,7 +198,7 @@ export default function Sidebar() {
   const isActive = (path) => {
     const p = location.pathname;
     if (path === "/leads") {
-      return p === "/" || p.startsWith("/leads");
+      return p.startsWith("/leads");
     }
     if (path === "/pipeline/new") {
       return p.startsWith("/pipeline");
@@ -229,6 +264,7 @@ export default function Sidebar() {
         {!collapsed && runningPipelines.length > 0 && !progressOnScreen && (
           <RunningCard runs={runningPipelines} onOpen={() => navigate("/pipeline/new?tab=running")} />
         )}
+        <UserRow user={user} collapsed={collapsed} onSignOut={logout} />
         <div className="side-foot-row">
           <NavItem
             item={SETTINGS_ITEM}

@@ -92,6 +92,9 @@ Backend reads from environment variables (a `.env` in the repo root is loaded au
 | `CLAUDE_MONTHLY_CAP_USD` / `GEMINI_MONTHLY_CAP_USD` | `25` | Soft monthly spend cap per provider |
 | `ELU_SECRET_KEY` | — | Master encryption key (else a key file is generated, see below) |
 | `ELU_SECRET_KEY_FILE` | `backend/.secret.key` | Path to the master key file |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | `boltfusion@gmail.com` / `#Bolt1234` / `Bolt Fusion Admin` | Admin account created on first backend start (never overwritten afterwards) |
+
+> **Sign-in**: the app opens on the public Home page (`/`). Every dashboard screen requires signing in at `/login`; the admin account above is seeded automatically on startup.
 
 > **API keys are best set from the app**: Settings (and AutoPP → Settings) → paste the key → it is encrypted before being written to the database.
 

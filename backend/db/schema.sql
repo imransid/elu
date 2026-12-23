@@ -240,6 +240,31 @@ CREATE TABLE pipeline_runs (
 );
 
 -- ==============================================
+-- USERS + SESSIONS (sign-in, routers/auth.py)
+-- ==============================================
+-- The admin account is seeded on backend startup (ADMIN_EMAIL /
+-- ADMIN_PASSWORD). Sessions store only the SHA-256 of the bearer token.
+CREATE TABLE IF NOT EXISTS users (
+    id             SERIAL PRIMARY KEY,
+    email          VARCHAR(255) UNIQUE NOT NULL,           -- Stored lowercased
+    password_hash  TEXT NOT NULL,                          -- pbkdf2_sha256$iter$salt$hash
+    name           VARCHAR(120),
+    role           VARCHAR(20) NOT NULL DEFAULT 'user',    -- 'admin' | 'user'
+    is_active      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_login_at  TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id            SERIAL PRIMARY KEY,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash    CHAR(64) UNIQUE NOT NULL,
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    expires_at    TIMESTAMP NOT NULL
+);
+
+-- ==============================================
 -- SETTINGS TABLE
 -- ==============================================
 -- Key-value store for app settings. Values are
